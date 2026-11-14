@@ -178,13 +178,7 @@ For tasks that don't match a specific process file.
 
 **When:** During email sync, dashboard, or explicit "next step" query.
 
-**Thresholds:**
-
-| Priority | Stale if no activity for |
-|----------|--------------------------|
-| P1 | > 2 days |
-| P2 | > 5 days |
-| P3 | > 10 days |
+**Thresholds:** read them from [`views_config.md`](../views_config.md) — that table is the only source. Do not restate the numbers here; they drifted apart the last time they were written twice (`shared_config.py` now parses the config file, so a second copy in this document would silently disagree with every script).
 
 **Logic:**
 1. Read task timeline → find last entry date

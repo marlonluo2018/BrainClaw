@@ -12,7 +12,7 @@ The review's findings are **advisory**: they ride along with the presented draft
 
 1. Read the body file completely, plus the task file when the email is task-related (it is the source of truth for what is established fact vs. internal reasoning).
 2. Classify every recipient (To + CC): **L&K internal** (L&K / Delivery Shared Service / operations roles), **IBM non-L&K** (BU leaders, requesters, EMs, GM, finance, procurement), or **external** (any non-@ibm.com address or vendor). The strictest class on the thread sets the screening bar.
-3. Run the scanner: `py -3 assistant_brain/scripts/screen_outgoing_body.py <body-file> --subject "..." --json` — treat its findings as input to this review, not the verdict; anything it flags that your semantic pass clears still appears as 🟡 "scanner flag, cleared for this audience".
+3. Run the scanner: `py -3 assistant_brain/scripts/screen_outgoing_body.py <body-file> --subject "..." --json` — treat its findings as input to this review, not the verdict; anything it flags that your semantic pass clears still appears as 🟡 "scanner flag, cleared for this audience". **Every finding the scanner returns must appear in the output with a disposition** (fixed, or cleared with a stated reason). Claiming a screening-table row as "checked clean" while the scanner reported something on it is a review failure, not a judgment call.
 4. Apply the screening table (below) to every sentence of the body and the subject — including the rows that end in "no finding": the output must show the table was worked, not skipped.
 5. Produce the findings in the locked output format (below).
 
@@ -27,8 +27,12 @@ The review's findings are **advisory**: they ride along with the presented draft
 | Internal approval-route disclosure ("via SVP exception", "offcycle approval", naming the exception/override mechanism a class went through) | 🟡 low | 🔴 high | 🔴 high |
 | Unconfirmed info (numbers/dates/promises without a source in the task file or thread) | 🔴 high | 🔴 high | 🔴 high |
 | Internal links (w3.ibm.com, lksprod.dst.ibm.com, ibm.box.com, ibm.sharepoint.com, wolf.yourlearning.ibm.com) | may keep | 🟡 low | 🔴 high |
-| Vendor contact names when a business requester is on the thread | — | 🔴 high (use company/role) | — |
+| Vendor company / contact names when a business requester is on the thread | 🟡 low (clear it explicitly) | 🔴 high (use company/role) | 🔴 high |
+
+> **Vendor names are scanner-detected since 2026-11-03.** `screen_outgoing_body.py` emits `vendor-name` (🔴 high) for every vendor company name and vendor contact person found in `contacts.md`. The scanner cannot see who is on the thread, so it flags them all — the review must then either clear each one on the 🟡 line with the reason ("L&K-internal only audience, no business requester") or fix the body. Never leave a `vendor-name` finding unaddressed: a business requester reading "培训机构（世达 / Coco）" learns the vendor's identity and contact from an L&K email, which is exactly the leak this row exists to prevent. Write the generic role instead ("培训机构", "the vendor", "the training provider").
 | Subject-line EPD numbers / Class IDs | 🟡 low | 🔴 high | 🔴 high |
+| Hand-written signature block (Mobile:/E-Mail:/Slack: lines in the body — Outlook appends the sender's signature on send, so it will appear twice) | 🔴 high (remove the block) | 🔴 high | 🔴 high |
+| Contextual & business ambiguity (受众范围、流程定性、严重度放大、责任人指代不清、承诺力度、时限前置条件等歧义) — see Ambiguity Gate below | 🟡 low | 🔴 high (must rewrite with exact scope, neutral scale, and unambiguous phrasing) | 🔴 high |
 
 ### The two deliberation classes
 
@@ -40,13 +44,54 @@ A sentence is deliberation when it exposes **how a decision was reached** rather
 
 1. **Does it name who influenced the outcome inside the approval/consultation chain?** — "per Hong Yang's suggestion", "George asked us to", "per Marlon's hold instruction" → deliberation. (Task-file Asks/Timeline language like "per Marlon:" is the strongest marker — that phrasing exists only in our internal records.)
 2. **Does it narrate options or process before the conclusion?** — "we considered internal SMEs but they were unavailable", "we evaluated postponing to Q1", "first we'll X, then depending on Y" (internal sequencing logic) → deliberation.
-3. **Does it attribute the request's origin or motive?** — "this training was requested because the AO team lacks...", "the vendor was chosen after we compared..." → deliberation when the motive/selection reasoning is ours, not the recipient's own.
+3. **Does it bleed from the user-assistant drafting dialogue (Turn-context bleeding / 无端反向解释)?** — Answering an objection raised by the user during drafting rather than something the recipient asked ("11月底不安排实际上台授课", "本次只是临时方案不需要担心", "我们并不是要立刻开班"). Test: *Did the recipient ask about this topic in the thread?* If the recipient never brought it up, explaining why we are *not* doing it is unprompted defensiveness that leaks internal hesitation and deliberation → 🔴 high for non-L&K/external, 🟡 low for L&K internal. Rule: state positive requirements only; drop unprompted disclaimers.
+4. **Does it attribute the request's origin or motive?** — "this training was requested because the AO team lacks...", "the vendor was chosen after we compared..." → deliberation when the motive/selection reasoning is ours, not the recipient's own.
 
 **Rewrite direction for both classes**: keep the conclusion, drop the reasoning chain — "per Hong Yang's suggestion all spend goes through Andrew" → "all spend actions go through Andrew for approval"; "we considered SMEs but they were unavailable" → "internal SMEs are currently unavailable".
 
 **Approval-route disclosure is its own row, not class 2.** Phrases like "approved via SVP exception", "through offcycle approval", "by GM exception" disclose the internal approval mechanism a class went through — an override route that exists only because normal governance didn't apply. Even when no influencer is named and no options are narrated (so the class-2 tests miss it), the route itself is internal information: it tells the recipient this spend was not normally approved, which can weaken the requester's position in vendor negotiations and invites questions about why. Rewrite: keep the outcome only — "was approved in EPD" — unless the recipient is inside that approval chain (L&K internal / the approver themselves / procurement already engaged in the exception workflow, where it stays 🟡).
 
-Severity meaning: **🔴 high** = would leak internal information or commit the sender to something unverified if it reaches this audience; must be explicitly acknowledged by the user before sending. **🟡 low** = technically internal but low-risk for this audience; mention, don't insist.
+### The Ambiguity Gate (业务语境与防歧义把关)
+
+Drafters write with full internal context in their heads, but **recipients (especially busy business leaders / BU leads) read quickly and default to the worst, biggest, or most alarmist interpretation**. An email is defective if its phrasing allows a reasonable recipient to misread the scope, the severity, or the commitment.
+
+Every draft must pass the **Seven Ambiguity Stress Tests** before presentation: three misreading tests (scope, severity, actor), two commitment tests (certainty, preconditions), one comprehensibility test, and one catch-all worst-case reading. The gate applies at **both drafting and review** — vague wording is caught while writing, not left for the review to rescue.
+
+1. **Scope Inflation Test (范围受众夸大风险 — 🔴 high for non-L&K/external):**
+   - **Pattern:** Bare "全员", "所有人", "all hands", "大家", "全面通知", "系统广播".
+   - **Failure scenario:** The drafter meant "all 128 people in this small sector", but the BU Leader reads "全员" + official mailbox and assumes an unauthorized, company-wide blast (FNC China 2,000+ people), triggering panic that an internal drill or draft was leaked across IBM.
+   - **Rule:** Never use bare universal scope words. **Every mention of "全员/all" must carry an explicit organizational qualifier**: "Distribution 部门全员", "项目组内全员", "本次试点学员".
+
+2. **Severity Distortion Test (流程严重度失真与恐慌定性 — 🔴 high for non-L&K/external):**
+   - **Pattern:** Using heavy, systemic, or dramatic words for ordinary operational friction — e.g. "组织架构变动，流程还没理顺/变动频繁/受阻", "系统故障暂时瘫痪", "机制没有落实".
+   - **Failure scenario:** An ordinary temporary workaround (e.g. shared mailbox permission pending) is described using systemic words ("流程一直在变动"), leading business stakeholders to believe L&K governance has broken down or operations are in chaos.
+   - **Rule:** Describe specific technical facts or actions neutrally, never systemic or organizational instability. Rewrite "组织架构变动导致公用邮箱流程还在调整落实" → "为确保大家今天下班前收到链接，本次先由我直接发出，后续统筹按公用邮箱发布".
+
+3. **Actor & Responsibility Ambiguity (权责与动作主体模糊 — 🔴 high for non-L&K/external):**
+   - **Pattern:** Passive voice ("相关审批会被推进", "会有人跟进", "相关流程在处理") or ambiguous pronouns ("我们", "他们").
+   - **Failure scenario:** The recipient doesn't know whether *they* need to act, whether their leader needs to approve, or whether L&K already owns it.
+   - **Rule:** State the exact acting role: "L&K 团队正在向 IT 申请公用邮箱权限", "请业务 Leader 确认", rather than vague "我们/他们/后续会处理".
+
+4. **Commitment & Certainty Ambiguity (承诺与确定性失真 — 🟡 low, escalates to 🔴 when quoted back):**
+   - **Pattern:** Hedges presented as commitments — "我们会处理", "尽量安排", "争取本周", "应该没问题", "预计下周可以", "后续会统一", "will try to", "aim to", "expected to".
+   - **Failure scenario:** The drafter means exploratory intent, but the recipient reads a firm promise, screenshots it, and later uses it to hold the sender accountable ("你上次邮件说会处理的"). Follow-up friction and escalations most often originate here, not in scope misreads.
+   - **Rule:** Every future-action sentence states its certainty level explicitly — "计划" vs "已确认" — or is dropped. Never let a hedge travel to a business recipient as a commitment. The scanner flags hedge + date combos ("commitment-hedge-ambiguity") as advisory 🟡; the semantic review judges whether the sentence reads as a promise.
+
+5. **Precondition & Deadline Decoupling (时限与前置条件脱节 — 🔴 high for non-L&K/external when a date is promised):**
+   - **Pattern:** A date promised without its dependency — "下周开课" (unsaid: contingent on vendor PO approval), "本周五发邀请" (unsaid: contingent on the roster being confirmed).
+   - **Failure scenario:** The date lives in the drafter's head as conditional; the recipient reads it as unconditional. When the precondition slips and the date moves, the recipient's first reaction is that the sender broke a promise, not that a dependency failed.
+   - **Rule:** Any dated commitment carries its precondition in the same sentence ("待名单确认后，预计本周五发出") or carries no date at all. Semantic test only — the scanner cannot infer dependencies.
+
+6. **Vague Wording Comprehensibility (用词含糊不可理解 — 🟡 low for L&K internal, 🔴 high for non-L&K/external):**
+   - **Pattern:** Words the recipient cannot act on or understand — vague descriptors ("还比较概括", "有点问题", "不太合适", "差不多就行"), unexplained jargon or abbreviations, or characterizations that don't say what specifically is missing or wrong.
+   - **Failure scenario:** The drafter knows what was meant ("fill in these two columns with these specifics"), but the recipient cannot decode the ask and either replies with the same vagueness or asks a clarification round-trip, delaying the thread.
+   - **Rule:** Every request states concretely what to provide or change. If a phrase needs the drafter's internal context to decode, rewrite it at drafting time — do not rely on the review to catch it.
+
+7. **The Recipient Worst-Case Reading (收件人"最坏解读压力测试" — catch-all):**
+   - **Review question:** *If the most senior recipient on this thread reads this email in 5 seconds between meetings, what is the most alarming, accusatory, or chaotic thing they could take away?*
+   - If that worst-case reading is plausible from the literal wording, the draft **must be rewritten** to close that loophole before send approval is offered. This test catches what tests 1–5 miss; the named tests exist so coverage is systematic, not improvised.
+
+Severity meaning: **🔴 high** = would leak internal information, commit the sender to something unverified, or allow a damaging misinterpretation if it reaches this audience; must be explicitly acknowledged by the user before sending. **🟡 low** = technically internal but low-risk for this audience; mention, don't insist.
 
 ## Output format
 
@@ -65,7 +110,7 @@ The review is only valid in this locked structure — it is the audit trail that
 - 🟡 <category> — "<short quote>" → <note>
 (or "None")
 
-**Checked clean:** <list the screening-table rows worked with no finding, e.g. "EPD/Class/PO numbers; task IDs; AI-attribution; task-handling deliberation; approval-route; unconfirmed numbers; internal links; vendor names; subject identifiers">
+**Checked clean:** <list the screening-table rows worked with no finding, e.g. "EPD/Class/PO numbers; task IDs; AI-attribution; task-handling deliberation; approval-route; unconfirmed numbers; internal links; vendor names; subject identifiers; ambiguity-stress-tests">
 ```
 
 Rules for the output:

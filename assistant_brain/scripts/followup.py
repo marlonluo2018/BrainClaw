@@ -5,7 +5,8 @@ import json
 import argparse
 from datetime import date
 
-from shared_config import BRAIN_DIR, PROJECT_ROOT, STALE_THRESHOLDS, PROCESS_MATCH_RULES, safe_read, scan_tasks, _parse_date_field, configure_utf8_stdio
+from shared_config import (BRAIN_DIR, PROJECT_ROOT, stale_threshold, PROCESS_MATCH_RULES, safe_read,
+                           scan_tasks, _parse_date_field, configure_utf8_stdio, ask_is_closed)
 
 configure_utf8_stdio()
 
@@ -77,7 +78,11 @@ def parse_task_file(content: str) -> dict:
                     "description": tm.group(2),
                 })
                 continue
-            tm2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4})\*\*\s*\[(.+?)\]:?\s*(.+)$', line)
+            # Optional time-of-day or time-range may follow the date inside the
+            # bold header: "**Mon Nov 02, 2026 20:12**", "**Mon Nov 02, 2026 ~17:45**",
+            # "**Mon Nov 02, 2026 14:29–14:37**". Without allowing this, every
+            # timed entry was silently skipped.
+            tm2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})(?:[^*]*)\*\*\s*\[(.+?)\]:?\s*(.+)$', line)
             if tm2:
                 d = _parse_date_field(tm2.group(1))
                 result["timeline_entries"].append({
@@ -86,7 +91,7 @@ def parse_task_file(content: str) -> dict:
                     "description": tm2.group(3),
                 })
                 continue
-            tm2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4})\*\*\s+(.+)$', line)
+            tm2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})(?:[^*]*)\*\*\s+(.+)$', line)
             if tm2:
                 d = _parse_date_field(tm2.group(1))
                 result["timeline_entries"].append({
@@ -97,7 +102,7 @@ def parse_task_file(content: str) -> dict:
 
         # Parse owed-to-me asks
         elif section == 'asks_in':
-            if line.strip().startswith('- ~~'):
+            if ask_is_closed(line):
                 continue
             am = re.match(r'^- (.+?) ⏳ (.+?): (.+)$', line)
             if am:
@@ -109,7 +114,7 @@ def parse_task_file(content: str) -> dict:
 
         # Parse owed-by-me asks
         elif section == 'asks_out':
-            if line.strip().startswith('- ~~') or line.strip().startswith('- [x]'):
+            if ask_is_closed(line):
                 continue
             am = re.match(r'^- \[.\]\s*(.+?) 🎯 (?:(?:to )?(.+?): )?(.+)$', line)
             if am:
@@ -142,9 +147,21 @@ def parse_task_file(content: str) -> dict:
                     "email": email,
                 })
 
-    # Determine last timeline date
+    # Determine last (most recent) timeline date — always the MAX date, never the
+    # first bullet: timelines are not strictly newest-first, so taking [0] can
+    # report an older date than the file actually contains.
     if result["timeline_entries"]:
-        result["last_timeline_date"] = result["timeline_entries"][-1]["date"]
+        iso_dates = [e["date"] for e in result["timeline_entries"] if re.match(r'^\d{4}-\d{2}-\d{2}$', e["date"])]
+        if iso_dates:
+            result["last_timeline_date"] = max(iso_dates)
+        else:
+            parsed_dates = [
+                d for d in (_parse_date_field(e["date"]) for e in result["timeline_entries"]) if d
+            ]
+            if parsed_dates:
+                result["last_timeline_date"] = max(parsed_dates).isoformat()
+            else:
+                result["last_timeline_date"] = result["timeline_entries"][0]["date"]
 
     return result
 
@@ -211,7 +228,7 @@ def find_stale_tasks(today: date, target_task: str = None) -> list:
 
         parsed = parse_task_file(content)
         priority = st.priority or "P3"
-        threshold = STALE_THRESHOLDS.get(priority, 10)
+        threshold = stale_threshold(priority)
 
         # Calculate days since last activity
         last_date_str = parsed["last_timeline_date"]

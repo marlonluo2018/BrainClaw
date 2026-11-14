@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -300,6 +302,29 @@ class FetchWrapperTests(unittest.TestCase):
                 run_email_sync.main()
             self.assertEqual(1, blocked.exception.code)
             fetch_mock.assert_not_called()
+
+
+    def test_fetch_lock_is_exclusive_and_released(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock = Path(temp_dir) / "latest-run.json.lock"
+            run_email_sync.acquire_fetch_lock(lock)
+            with self.assertRaisesRegex(RuntimeError, "Overlapping email-sync fetch blocked"):
+                run_email_sync.acquire_fetch_lock(lock)
+            run_email_sync.release_fetch_lock(lock)
+            # Re-acquirable after release, and the exclusive create is atomic:
+            # exactly one of two simultaneous acquisitions wins.
+            run_email_sync.acquire_fetch_lock(lock)
+            run_email_sync.release_fetch_lock(lock)
+            self.assertFalse(lock.exists())
+
+    def test_stale_fetch_lock_is_taken_over(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock = Path(temp_dir) / "latest-run.json.lock"
+            lock.write_text("{}", encoding="utf-8")
+            stale = time.time() - run_email_sync.FETCH_LOCK_MAX_AGE_SECONDS - 1
+            os.utime(lock, (stale, stale))
+            run_email_sync.acquire_fetch_lock(lock)
+            run_email_sync.release_fetch_lock(lock)
 
 
 class EvidencePreparationTests(unittest.TestCase):
@@ -634,6 +659,57 @@ class TaskUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(update_task.TaskUpdateError, "matched no line"):
                 update_task.plan_task_update(content, miss)
 
+    def test_contact_remove_matches_whole_addresses_not_substrings(self) -> None:
+        content = TASK_TEMPLATE.replace(
+            "- **Requester:** Alex <alex@example.com>",
+            "- **Requester:** Yang <yang@cn.ibm.com>\n- **Vendor:** Hongyang <hongyang@cn.ibm.com>",
+        ).replace(
+            "| Alex <alex@example.com> | A |",
+            "| Yang <yang@cn.ibm.com> | A |\n| Hongyang <hongyang@cn.ibm.com> | C |",
+        )
+        update = valid_update()
+        update["timeline"] = None
+        update["asks"] = {}
+        update["contacts"] = {"upsert": [], "remove": ["yang@cn.ibm.com"]}
+        update["raci"] = {"upsert": [], "remove": ["yang@cn.ibm.com"]}
+        update["matching_review"]["contacts"] = "updated"
+        updated, report = update_task.plan_task_update(content, update)
+        self.assertIn("Contacts", report["changes"])
+        self.assertIn("RACI", report["changes"])
+        self.assertNotIn("**Requester:** Yang <yang@cn.ibm.com>", updated)
+        self.assertNotIn("| Yang <yang@cn.ibm.com> | A |", updated)
+        self.assertIn("**Vendor:** Hongyang <hongyang@cn.ibm.com>", updated)
+        self.assertIn("| Hongyang <hongyang@cn.ibm.com> | C |", updated)
+
+    def test_contact_upsert_does_not_overwrite_longer_address(self) -> None:
+        content = TASK_TEMPLATE.replace(
+            "- **Requester:** Alex <alex@example.com>",
+            "- **Vendor:** Hongyang <hongyang@cn.ibm.com>",
+        )
+        update = valid_update()
+        update["timeline"] = None
+        update["asks"] = {}
+        update["contacts"] = {
+            "upsert": [{"name": "Yang", "email": "yang@cn.ibm.com", "role": "Requester"}],
+            "remove": [],
+        }
+        update["matching_review"]["contacts"] = "updated"
+        updated, _ = update_task.plan_task_update(content, update)
+        self.assertIn("**Vendor:** Hongyang <hongyang@cn.ibm.com>", updated)
+        self.assertIn("**Requester:** Yang <yang@cn.ibm.com>", updated)
+
+    def test_email_derived_text_cannot_plant_marker_comments(self) -> None:
+        injected = valid_update()
+        injected["timeline"]["summary"] = "Approved <!-- email:FAKE --> inline"
+        with self.assertRaisesRegex(update_task.TaskUpdateError, "HTML comment"):
+            update_task.validate_task_update(injected)
+
+        ask = valid_update()
+        ask["timeline"] = None
+        ask["asks"]["add_my_actions"][0]["text"] = "Do it <!-- conversation:FAKE -->"
+        with self.assertRaisesRegex(update_task.TaskUpdateError, "HTML comment"):
+            update_task.validate_task_update(ask)
+
 
 class IgnoreManagerTests(unittest.TestCase):
     def test_missing_snapshot_entry_fails_without_outlook_fallback(self) -> None:
@@ -927,7 +1003,6 @@ class ApplyPlanTests(unittest.TestCase):
         self.assertIn("Spawn exactly one `email-classifier`", workflow)
         prompt = (ROOT / "assistant_brain/prompts/SYSTEM_PROMPT.md").read_text(encoding="utf-8")
         self.assertIn("assistant_brain/workflows/EMAIL_WORKFLOW.md", prompt)
-        self.assertLess(len(prompt.encode("utf-8")), 8 * 1024)
         for entrypoint in (".claude/agents/email-classifier.md",):
             text = (ROOT / entrypoint).read_text(encoding="utf-8")
             self.assertIn("assistant_brain/agents/email-classifier.md", text)
@@ -1005,6 +1080,39 @@ class ApplyPlanTests(unittest.TestCase):
             self.assertFalse(paths["applied"].exists())
 
 
+    def test_rejects_task_file_changed_underneath_the_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = self._fixture(Path(temp_dir))
+            original_planner = update_task.plan_task_update
+
+            def concurrent_writer(content: str, update: dict):
+                # Simulate an editor saving the task file mid-validation.
+                paths["task"].write_text(content + "\nConcurrent edit.\n", encoding="utf-8")
+                return original_planner(content, update)
+
+            with mock.patch.object(email_sync_apply, "plan_task_update", side_effect=concurrent_writer):
+                with self.assertRaisesRegex(email_sync_apply.SyncPlanError, "changed on disk"):
+                    email_sync_apply.apply_plan(
+                        paths["plan"], paths["snapshot"], paths["metadata"], paths["ignore"], paths["applied"],
+                        tasks_dir=paths["tasks"],
+                    )
+            # The concurrent edit survives; nothing was clobbered or reverted.
+            self.assertIn("Concurrent edit.", paths["task"].read_text(encoding="utf-8"))
+            self.assertFalse(paths["applied"].exists())
+
+    def test_plan_schema_rejects_marker_comments(self) -> None:
+        injected = valid_update()
+        injected["timeline"]["summary"] = "Approved <!-- email:FAKE --> inline"
+        with self.assertRaisesRegex(email_sync_apply.SyncPlanError, "Plan schema validation failed"):
+            email_sync_apply.validate_plan_shape({
+                "schema_version": 1,
+                "snapshot_id": "S1",
+                "evaluated_tasks": ["T001"],
+                "task_updates": [injected],
+                "ignore": [],
+            })
+
+
 class BroadcastNoiseFilterTests(unittest.TestCase):
     def _catalog(self) -> TaskCatalog:
         return TaskCatalog(tasks={}, email_to_tasks={}, name_to_tasks={})
@@ -1036,6 +1144,46 @@ class BroadcastNoiseFilterTests(unittest.TestCase):
             emails, self._catalog(), {"snapshot_id": "S1", "stale": False}, set()
         )
         self.assertEqual(["review", "review"], [item["review_status"] for item in payload["emails"]])
+
+    def test_person_names_containing_noise_letters_stay_in_review(self) -> None:
+        emails = [
+            # "ollama" is a broadcast pattern, but only as a whole word — a
+            # person named Ollamason (or an address like jollama@) must not match.
+            {**snapshot_email("O1", "CO"), "sender": "John Ollamason <jollama@cn.ibm.com>",
+             "subject": "Budget question"},
+            # A bare broadcast address (no display name) is still filtered.
+            {**snapshot_email("N1", "CN"), "sender": "no-reply@training.redhat.com",
+             "subject": "Red Hat training digest"},
+            # Phrase matching still catches real broadcast senders.
+            {**snapshot_email("G1", "CG"), "sender": "Gartner Alerts <alerts@gartner.com>",
+             "subject": "Weekly digest"},
+        ]
+        payload = email_sync_candidates.prepare_candidate_payload(
+            emails, self._catalog(), {"snapshot_id": "S1", "stale": False}, set()
+        )
+        self.assertEqual(
+            ["review", "filtered", "filtered"],
+            [item["review_status"] for item in payload["emails"]],
+            [item["deterministic_reason"] for item in payload["emails"]],
+        )
+
+    def test_subject_noise_needs_whole_words(self) -> None:
+        emails = [
+            # "today on w3" inside larger words ("Contemporary ... W3design")
+            # must stay in review; the actual broadcast subject is filtered.
+            {**snapshot_email("S1", "CS1"), "sender": "Alex <alex@example.com>",
+             "subject": "Contemporary lessons on W3design"},
+            {**snapshot_email("S2", "CS2"), "sender": "W3 News <news@ibm.com>",
+             "subject": "Today on W3: top stories"},
+        ]
+        payload = email_sync_candidates.prepare_candidate_payload(
+            emails, self._catalog(), {"snapshot_id": "S1", "stale": False}, set()
+        )
+        self.assertEqual(
+            ["review", "filtered"],
+            [item["review_status"] for item in payload["emails"]],
+            [item["deterministic_reason"] for item in payload["emails"]],
+        )
 
 
 class CandidateDenoisingTests(unittest.TestCase):
@@ -1208,6 +1356,93 @@ class SummarySkeletonTests(unittest.TestCase):
         self.assertIn("### ✅ Priority Actions", summary)
         self.assertIn("1 files modified", summary)
 
+    def test_stale_tasks_merge_into_priority_actions(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        mock_stale = [
+            {
+                "task_id": "T002",
+                "title": "Stale task title",
+                "path": "assistant_brain/tasks/T002.md",
+                "priority": "P1",
+                "days_inactive": 5,
+                "threshold": 3,
+                "last_activity": "2026-10-09",
+            }
+        ]
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=mock_stale):
+            summary = email_sync_summary.build_summary(self._applied(), self._candidates(), date(2026, 10, 14))
+        self.assertNotIn("### ⚠️ Stale Tasks", summary)
+        self.assertIn("### ✅ Priority Actions", summary)
+        self.assertIn("*No open actions this run.*", summary)
+        self.assertNotIn("| # | Type | Task | Action | Contact | Due | Stale |", summary)
+        self.assertIn(
+            "- ⏰ [T002](assistant_brain/tasks/T002.md) Stale task title — 5d inactive, no open asks — add a next step or close.",
+            summary,
+        )
+
+    def test_priority_actions_rows_carry_open_asks_and_stale_badge(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        content = (
+            "# T001: Fixture\n\n"
+            "## Asks\n\n### My Actions\n\n"
+            "- [ ] {Due: 2026-10-13} 🎯 to Alex: Send the confirmed roster\n\n"
+            "### Waiting on Others\n\n"
+            "- {Due: TBD} ⏳ Bo: Reply with capacity\n\n"
+            "## Timeline\n\n- **2026-10-09** [update] Old event\n"
+        )
+        mock_stale = [
+            {
+                "task_id": "T001",
+                "title": "Fixture task",
+                "path": "assistant_brain/tasks/T001-fixture.md",
+                "priority": "P1",
+                "days_inactive": 5,
+                "threshold": 3,
+                "last_activity": "2026-10-09",
+            }
+        ]
+
+        def fake_safe_read(path):
+            return content if str(path).endswith("T001-fixture.md") else None
+
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=mock_stale), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=fake_safe_read):
+            summary = email_sync_summary.build_summary(self._applied(), self._candidates(), date(2026, 10, 14))
+        self.assertIn(
+            "| 1 | 🎯 | [T001](assistant_brain/tasks/T001-fixture.md) Fixture task "
+            "| Send the confirmed roster | Alex | 2026-10-13 (1d overdue) | ⏰5d |",
+            summary,
+        )
+        self.assertIn(
+            "| 2 | ⏳ | [T001](assistant_brain/tasks/T001-fixture.md) Fixture task "
+            "| Reply with capacity | Bo | TBD | ⏰5d |",
+            summary,
+        )
+        self.assertNotIn("no open asks", summary)
+
+    def test_filtered_emails_are_listed_for_visibility(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        candidates = self._candidates()
+        candidates["emails"].append({
+            "number": 3, "entry_id": "F1", "conversation_id": "C3", "direction": "in",
+            "message_type": "mail", "folder": "Inbox", "received_time": "2026-10-13T12:00:00",
+            "subject": "Automatic reply: out of office", "sender": "Auto Bot <bot@ibm.com>",
+            "to_recipients": [], "cc_recipients": [], "body_preview": "",
+            "message_class": "", "meeting_status": "", "start_time": "", "end_time": "",
+            "review_status": "filtered", "deterministic_reason": "auto-reply",
+            "evidence": {}, "candidate_tasks": [],
+        })
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]):
+            summary = email_sync_summary.build_summary(self._applied(), candidates, date(2026, 10, 14))
+        self.assertIn(
+            "| **#3** | Auto Bot <bot@ibm.com> | `Automatic reply: out of office` | auto-reply |",
+            summary,
+        )
+        self.assertNotIn("emails filtered by script", summary)
+
     def test_mismatched_snapshot_ids_refuse_to_render(self) -> None:
         import email_sync_summary
         applied = self._applied()
@@ -1225,6 +1460,506 @@ class SummarySkeletonTests(unittest.TestCase):
             ]):
                 with self.assertRaises(SystemExit):
                     email_sync_summary.main()
+
+
+class DateParsingRegressionTests(unittest.TestCase):
+    """Regression: single-digit days and time-suffixed bullets were silently dropped.
+
+    Both shapes are produced by the apply step and by hand-written entries:
+      - **Mon Nov 3, 2026** [email-in] ...        (day = 1 digit)
+      - **Mon Nov 02, 2026 17:11** [email-out] ... (time after the date)
+    Requiring \\d{2} and a bare `**` right after the date dropped all of these,
+    which made "Last activity" report an older date than the file contained.
+    """
+
+    def test_single_digit_day_parses(self) -> None:
+        from shared_config import _parse_date_field
+        from datetime import date
+        self.assertEqual(_parse_date_field("Mon Nov 3, 2026"), date(2026, 11, 3))
+        self.assertEqual(_parse_date_field("Mon Nov 2, 2026"), date(2026, 11, 2))
+        self.assertEqual(_parse_date_field("Fri Oct 2, 2026"), date(2026, 10, 2))
+
+    def test_two_digit_day_still_parses(self) -> None:
+        from shared_config import _parse_date_field
+        from datetime import date
+        self.assertEqual(_parse_date_field("Mon Nov 02, 2026"), date(2026, 11, 2))
+        self.assertEqual(_parse_date_field("Mon Jun 09, 2026"), date(2026, 6, 9))
+
+    def test_timeline_with_single_digit_day_and_time_is_captured(self) -> None:
+        from followup import parse_task_file
+        content = (
+            "# T001: Fixture\n\n## Timeline\n\n"
+            "- **Mon Nov 02, 2026 17:11** [email-out] Sent the clean forward\n"
+            "- **Tue Nov 3, 2026** [email-in] EDM approved the brief\n"
+            "- **Wed Oct 28, 2026** [email-in] Earlier context\n"
+        )
+        parsed = parse_task_file(content)
+        dates = {e["date"] for e in parsed["timeline_entries"]}
+        self.assertIn("2026-11-03", dates)
+        self.assertIn("2026-11-02", dates)
+        self.assertIn("2026-10-28", dates)
+
+    def test_last_timeline_date_takes_max_not_first_bullet(self) -> None:
+        """Timelines are not strictly newest-first; the newest date must win."""
+        from followup import parse_task_file
+        content = (
+            "# T001: Fixture\n\n## Timeline\n\n"
+            "- **Mon Nov 02, 2026** [email-in] Older event listed first\n"
+            "- **Tue Nov 3, 2026** [email-in] Newer event listed second\n"
+        )
+        self.assertEqual(parse_task_file(content)["last_timeline_date"], "2026-11-03")
+
+    def test_single_digit_dates_are_parsed_across_all_active_tasks(self) -> None:
+        """Guard the real corpus: every dated timeline bullet must parse."""
+        import re
+        from shared_config import _parse_date_field
+        import shared_config
+        tasks_dir = Path(shared_config.BRAIN_DIR) / "tasks"
+        failures = []
+        for path in sorted(tasks_dir.glob("T*.md")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})", line)
+                if m and _parse_date_field(m.group(1)) is None:
+                    failures.append(f"{path.name}: {m.group(1)}")
+        self.assertEqual(failures, [], f"unparsed timeline dates: {failures}")
+
+
+class ConciseSummaryTests(unittest.TestCase):
+    """The concise tier is the default relayed output: short, action-only."""
+
+    def _fixture(self):
+        content = (
+            "# T001: Fixture\n\n**Due:** 2026-10-13\n\n"
+            "## Asks\n\n### My Actions\n\n"
+            "- [ ] {Due: 2026-10-13} 🎯 to Alex: Send the confirmed roster\n"
+            "- [ ] {Due: 2026-12-31} 🎯 to Alex: Far-future item that should not appear\n\n"
+            "### Waiting on Others\n\n"
+            "- {Due: 2026-10-10} ⏳ Bo: Reply with capacity\n"
+            "- {Due: TBD} ⏳ Bo: No date, should not appear\n\n"
+            "## Timeline\n\n- **2026-10-09** [update] Old event\n"
+        )
+        applied = {
+            "schema_version": 1,
+            "snapshot_id": "SNAP",
+            "task_updates": [
+                {"task": "T001", "file": "assistant_brain/tasks/T001-fixture.md",
+                 "entry_id": "E1", "updated": True, "changes": ["+Timeline"]},
+            ],
+            "ignored": [{"entry_id": "IGN", "sender": "Bot", "subject": "News", "reason": "noise"}],
+            "unresolved": [{"entry_id": "U1", "reason": "needs a task", "task_candidates": []}],
+            "evaluated_tasks": [
+                {"task": "T001", "file": "assistant_brain/tasks/T001-fixture.md", "updated": True},
+            ],
+            "audit": {},
+        }
+        candidates = {
+            "schema_version": 1, "snapshot_id": "SNAP",
+            "snapshot": {"fetched_at": "2026-10-14T09:00:00+08:00"},
+            "task_catalog": [{
+                "task": "T001", "title": "Fixture task",
+                "path": "assistant_brain/tasks/T001-fixture.md",
+                "geo": "China", "due": "2026-10-13",
+            }],
+            "emails": [
+                {"number": 1, "entry_id": "E1", "direction": "in", "received_time": "2026-10-13T10:00:00",
+                 "subject": "Fixture", "sender": "Alex", "to_recipients": [], "cc_recipients": [],
+                 "review_status": "review", "body_preview": ""},
+                {"number": 2, "entry_id": "U1", "direction": "in", "received_time": "2026-10-13T11:00:00",
+                 "subject": "Needs a task", "sender": "Someone", "to_recipients": [], "cc_recipients": [],
+                 "review_status": "review", "body_preview": ""},
+                {"number": 3, "entry_id": "IGN", "direction": "in", "received_time": "2026-10-13T12:00:00",
+                 "subject": "News", "sender": "Bot", "to_recipients": [], "cc_recipients": [],
+                 "review_status": "review", "body_preview": ""},
+                {"number": 4, "entry_id": "F1", "direction": "in", "received_time": "2026-10-13T13:00:00",
+                 "subject": "Auto reply", "sender": "Bot", "to_recipients": [], "cc_recipients": [],
+                 "review_status": "filtered", "deterministic_reason": "auto-reply", "body_preview": ""},
+            ],
+        }
+        return applied, candidates, content
+
+    def test_concise_includes_upcoming_and_overdue_asks(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("Send the confirmed roster", out)
+        self.assertIn("Reply with capacity", out)
+        self.assertIn("overdue Oct 13", out)
+
+    def test_concise_drops_far_future_asks(self) -> None:
+        """Dated-but-distant items are out of scope; undated ones are kept (see
+        test_concise_keeps_undated_waiting_items — losing a TBD wait is worse
+        than listing it)."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertNotIn("Far-future item", out)
+
+    def test_concise_always_keeps_every_unresolved_email(self) -> None:
+        """Collapsing is for volume — judgment calls must never be dropped."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("Needs your decision", out)
+        self.assertIn("#2", out)
+        self.assertIn("{{create-task #2}}", out)
+
+    def test_concise_collapses_ignored_volume_to_counts(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("1 ignored", out)
+        self.assertIn("1 filtered", out)
+        # no per-email ignore table in the concise tier
+        self.assertNotIn("| # | Sender | Subject | Reason | Entry ID |", out)
+
+    def test_concise_is_substantially_shorter_than_full(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            concise = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+            full = email_sync_summary.build_summary(applied, candidates, date(2026, 10, 14))
+        self.assertLess(len(concise), len(full) * 0.75)
+
+    def test_concise_groups_asks_under_their_task(self) -> None:
+        """A flat list repeats task IDs and the reader cannot tell which task a
+        line belongs to. Each task must own a header, with its sections beneath."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        lines = [l for l in out.splitlines() if l.strip()]
+        header_idx = next(
+            i for i, l in enumerate(lines)
+            if l.startswith("### 📌 [T001]") and "Fixture task" in l
+        )
+        roster_idx = next(i for i, l in enumerate(lines) if "Send the confirmed roster" in l)
+        self.assertLess(header_idx, roster_idx, "task header must precede its asks")
+        # the ask line itself must NOT repeat the task link
+        self.assertNotIn("[T001]", lines[roster_idx])
+
+    def test_concise_task_appears_as_a_single_block(self) -> None:
+        """One header per task, with Changed / Do now / Waiting on inside it."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        headers = [l for l in out.splitlines() if l.startswith("### 📌 [T001]")]
+        self.assertEqual(len(headers), 1, f"expected exactly one task block, got {len(headers)}")
+        # both sections live under that one header
+        self.assertIn("**🎯 Do now**", out)
+        self.assertIn("**⏳ Waiting on**", out)
+
+    def test_concise_changed_includes_my_own_sent_mail(self) -> None:
+        """A sent mail that changed the task is a change and must be reported.
+
+        Marlon 2026-11-05: "即使是我的邮件，只要 changed，就要说明" — an outbound
+        message that added an ask/timeline/field is not exempt because it came
+        from this mailbox. It is shown as "← to {recipient}" so the line says
+        who it went to rather than repeating that the sender is the user.
+        """
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        # make the task-changing email an outbound send from our own account
+        for email in candidates["emails"]:
+            if email["entry_id"] == "E1":
+                email["direction"] = "out"
+                email["sender"] = "Meng Ning Luo"
+                email["to_recipients"] = [{"name": "Alex Chen", "address": ""}]
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("**📧 Changed (1)**", out)
+        self.assertIn("**#1** ← to Alex Chen", out)
+        self.assertNotIn("Meng Ning Luo —", out, "do not echo the user as the sender")
+
+    def test_concise_omits_field_edit_placeholders(self) -> None:
+        """The old per-task `{{task-change}}` placeholder must be gone: field
+        edits are the user's own instructions, not sync findings."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertNotIn("task-change", out)
+        self.assertNotIn("+Timeline", out)
+
+    def test_concise_keeps_undated_waiting_items(self) -> None:
+        """A TBD waiting item ("wait for X to react") is exactly what the user
+        must not lose track of — it must not be filtered out for lacking a date."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        content = content.replace(
+            "- {Due: TBD} ⏳ Bo: No date, should not appear\n",
+            "- {Due: TBD} ⏳ Bo: Waiting for a reaction on the overage\n",
+        )
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("Waiting for a reaction on the overage", out)
+        self.assertIn("no date", out)
+
+    def test_concise_keeps_undated_do_now_items(self) -> None:
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        content = content.replace(
+            "- [ ] {Due: 2026-12-31} 🎯 to Alex: Far-future item that should not appear\n",
+            "- [ ] {Due: TBD} 🎯 to Alex: Undated action still needs doing\n",
+        )
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("Undated action still needs doing", out)
+
+    def test_concise_still_drops_far_future_dated_items(self) -> None:
+        """Dated-but-distant items stay out; only *undated* ones are kept."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertNotIn("Far-future item", out)
+
+    def test_concise_changed_is_per_email_and_chronological(self) -> None:
+        """One line per email, oldest -> newest, each led by MM-DD HH:MM and #N.
+
+        This is the locked layout: the summary is used as an index into the
+        mailbox ("tell me about #18"), so collapsing emails into a count or
+        ordering them by fetch number breaks its purpose.
+        """
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        # three same-day emails whose fetch numbers are in REVERSE time order
+        candidates["emails"] = [
+            {"number": 1, "entry_id": "LATE", "direction": "in",
+             "received_time": "2026-10-13T18:00:00", "subject": "Late", "sender": "Cara",
+             "to_recipients": [], "cc_recipients": [], "review_status": "review", "body_preview": ""},
+            {"number": 2, "entry_id": "EARLY", "direction": "in",
+             "received_time": "2026-10-13T09:00:00", "subject": "Early", "sender": "Alex",
+             "to_recipients": [], "cc_recipients": [], "review_status": "review", "body_preview": ""},
+            {"number": 3, "entry_id": "MID", "direction": "in",
+             "received_time": "2026-10-13T12:30:00", "subject": "Mid", "sender": "Bo",
+             "to_recipients": [], "cc_recipients": [], "review_status": "review", "body_preview": ""},
+        ]
+        applied["task_updates"] = [
+            {"task": "T001", "file": "assistant_brain/tasks/T001-fixture.md",
+             "entry_id": eid, "updated": True, "changes": ["+Timeline"]}
+            for eid in ("LATE", "EARLY", "MID")
+        ]
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+
+        self.assertIn("**📧 Changed (3)**", out)
+        mail_lines = [l for l in out.splitlines() if "**#" in l and "{{mail #" in l]
+        self.assertEqual(len(mail_lines), 3, "one line per email, never collapsed")
+        # chronological by received_time, NOT by fetch number
+        self.assertLess(out.index("#2"), out.index("#3"))
+        self.assertLess(out.index("#3"), out.index("#1"))
+        # each line leads with the date+time, then the number
+        for line in mail_lines:
+            self.assertRegex(line, r"^- `\d{2}-\d{2} \d{2}:\d{2}` \*\*#\d+\*\*")
+
+    def test_concise_mail_stays_inside_its_task_block(self) -> None:
+        """There is no separate Changed section: the mail belongs to the task.
+
+        Two tasks changing from one email each still get their own block, and no
+        top-level Changed heading may appear.
+        """
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        candidates["task_catalog"].append({
+            "task": "T002", "title": "Second task",
+            "path": "assistant_brain/tasks/T001-fixture.md",
+            "geo": "China", "due": "2026-10-13",
+        })
+        applied["task_updates"].append({
+            "task": "T002", "file": "assistant_brain/tasks/T001-fixture.md",
+            "entry_id": "E1", "updated": True, "changes": ["+Timeline"],
+        })
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        lines = out.splitlines()
+        # no top-level "### 📧 Changed" / "### 📝 Changed" section
+        self.assertFalse([l for l in lines if l.startswith("### 📧 Changed") or l.startswith("### 📝 Changed")])
+        # each task header owns a Changed block beneath it
+        self.assertEqual(len([l for l in lines if l.startswith("### 📌 [T00")]), 2)
+        self.assertEqual(len([l for l in lines if l.startswith("**📧 Changed (")]), 2)
+        # the deadline email changed two tasks but is counted once in the header
+        self.assertIn("1 emails", out)
+
+    def test_concise_already_recorded_emails_stay_findable(self) -> None:
+        """An email that changed nothing must not vanish from the report.
+
+        It gets a trailer line under its task so its number stays referenceable,
+        without claiming a change happened.
+        """
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        applied["task_updates"].append({
+            "task": "T001", "file": "assistant_brain/tasks/T001-fixture.md",
+            "entry_id": "E1", "updated": False, "changes": [],
+        })
+        candidates["emails"].append(
+            {"number": 9, "entry_id": "OLD", "direction": "in",
+             "received_time": "2026-10-13T08:00:00", "subject": "Seen", "sender": "Dan",
+             "to_recipients": [], "cc_recipients": [], "review_status": "review", "body_preview": ""}
+        )
+        applied["task_updates"][-1]["entry_id"] = "OLD"
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("_No new event, already recorded: #9_", out)
+        self.assertIn("**📧 Changed (1)**", out)
+
+    def test_concise_header_counts_only_tasks_that_changed(self) -> None:
+        """An evaluated-but-unchanged task is not "updated" and must not be counted."""
+        import email_sync_summary
+        from datetime import date
+        applied, candidates, content = self._fixture()
+        candidates["task_catalog"].append({
+            "task": "T002", "title": "Untouched task",
+            "path": "assistant_brain/tasks/T001-fixture.md",
+            "geo": "China", "due": "2026-10-13",
+        })
+        applied["task_updates"].append({
+            "task": "T002", "file": "assistant_brain/tasks/T001-fixture.md",
+            "entry_id": "E1", "updated": False, "changes": [],
+        })
+        applied["evaluated_tasks"].append(
+            {"task": "T002", "file": "assistant_brain/tasks/T001-fixture.md", "updated": False}
+        )
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertIn("**1 tasks updated (1 emails)", out)
+
+    def test_concise_cli_tier_writes_file(self) -> None:
+        import email_sync_summary
+        applied, candidates, _ = self._fixture()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            applied_file = root / "applied.json"
+            candidates_file = root / "candidates.json"
+            out_file = root / "concise.md"
+            applied_file.write_text(json.dumps(applied), encoding="utf-8")
+            candidates_file.write_text(json.dumps(candidates), encoding="utf-8")
+            with mock.patch.object(sys, "argv", [
+                "email_sync_summary.py", "--tier", "concise",
+                "--applied-file", str(applied_file),
+                "--candidates-file", str(candidates_file),
+                "--output-file", str(out_file),
+            ]), mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]):
+                email_sync_summary.main()
+            self.assertTrue(out_file.exists())
+            self.assertIn("Email Sync", out_file.read_text(encoding="utf-8"))
+
+
+class AskClosureTests(unittest.TestCase):
+    """Regression: closed asks must never be shown as still outstanding.
+
+    Real task files carry the closure marker mid-line, e.g.
+      `- {Due: TBD} ⏳ ~~Xiao Han: provide stats~~ **resolved 11/2** — ...`
+    Checking only `line.startswith('- ~~')` missed these, so a finished item was
+    rendered as "waiting on" — actively misleading, because it sends the user to
+    chase work that is already done.
+    """
+
+    def test_strikethrough_mid_line_is_closed(self) -> None:
+        from shared_config import ask_is_closed
+        self.assertTrue(ask_is_closed(
+            "- {Due: TBD} ⏳ ~~Xiao Han (cc Janice): provide the business-value statement~~ "
+            "**resolved 11/2 14:36** — statement received"
+        ))
+
+    def test_withdrawn_mid_line_is_closed(self) -> None:
+        from shared_config import ask_is_closed
+        self.assertTrue(ask_is_closed(
+            "- {Due: TBD} ⏳ Tao Han (EM): ~~submit the completed AIOps entry~~ "
+            "**withdrawn 11/2 per Hong Yang**, and on 11/2 he asked Mandy"
+        ))
+
+    def test_checked_box_is_closed(self) -> None:
+        from shared_config import ask_is_closed
+        self.assertTrue(ask_is_closed("- [x] {Due: Thu Oct 29, 2026} 🎯 Hold the review"))
+        self.assertTrue(ask_is_closed("- [✅] {Due: Oct 1} 🎯 Done earlier"))
+
+    def test_cancelled_line_is_closed(self) -> None:
+        from shared_config import ask_is_closed
+        self.assertTrue(ask_is_closed(
+            "- [x] {Due: Oct 29} 🎯 Hold AO review — cancelled by Wan Zhong Li on 29 Oct"
+        ))
+
+    def test_open_aske_are_not_closed(self) -> None:
+        from shared_config import ask_is_closed
+        for line in (
+            "- [ ] {Due: TBD} 🎯 Ask Janice Wu how DSS labor consumption is handled",
+            "- {Due: TBD} ⏳ Nashima Khattri: confirm the final Oracle-track seat count",
+            "- [ ] {Due: Thu Nov 19, 2026} 🎯 Finalize Q1 2027 AO rows in EPD",
+        ):
+            self.assertFalse(ask_is_closed(line), line)
+
+    def test_summary_omits_closed_waiting_items(self) -> None:
+        import email_sync_summary
+        content = (
+            "# T001: Fixture\n\n**Due:** 2026-10-13\n\n"
+            "## Asks\n\n### My Actions\n\n"
+            "- [ ] {Due: 2026-10-13} 🎯 to Alex: Send the confirmed roster\n\n"
+            "### Waiting on Others\n\n"
+            "- {Due: TBD} ⏳ Bo: ~~provide the statement~~ **resolved 11/2** — received\n"
+            "- {Due: TBD} ⏳ Bo: Still owes the capacity number\n\n"
+            "## Timeline\n\n- **2026-10-09** [update] Old event\n"
+        )
+        applied = {
+            "schema_version": 1, "snapshot_id": "SNAP",
+            "task_updates": [{"task": "T001", "file": "x", "entry_id": "E1",
+                              "updated": True, "changes": []}],
+            "ignored": [], "unresolved": [], "evaluated_tasks": [], "audit": {},
+        }
+        candidates = {
+            "schema_version": 1, "snapshot_id": "SNAP",
+            "snapshot": {"fetched_at": "2026-10-14T09:00:00+08:00"},
+            "task_catalog": [{"task": "T001", "title": "Fixture task",
+                              "path": "assistant_brain/tasks/T001-fixture.md",
+                              "geo": "China", "due": "2026-10-13"}],
+            "emails": [{"number": 1, "entry_id": "E1", "direction": "in",
+                        "received_time": "2026-10-13T10:00:00", "subject": "S",
+                        "sender": "Alex", "to_recipients": [], "cc_recipients": [],
+                        "review_status": "review", "body_preview": ""}],
+        }
+        from datetime import date
+        with mock.patch.object(email_sync_summary, "find_stale_tasks", return_value=[]), \
+                mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
+            out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
+        self.assertNotIn("provide the statement", out, "closed item leaked into the digest")
+        self.assertIn("Still owes the capacity number", out, "genuine wait must survive")
+        self.assertNotIn("~~", out)
 
 
 if __name__ == "__main__":

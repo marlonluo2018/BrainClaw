@@ -21,8 +21,9 @@ STRICT_NOISE_CONTAINS: dict[str, str] = {}
 
 # Senders whose mail is broadcast/newsletter noise in every sync. Derived from
 # the semantic ignore pool: each pattern had repeated entries and never carried
-# a task event. Patterns match the sender display name case-insensitively
-# (substring). NOT for human senders — a person's mail always reaches review.
+# a task event. Patterns are matched case-insensitively as whole phrases
+# (word boundaries) against the display name and the email address. NOT for
+# human senders — a person's mail always reaches review.
 SENDER_NOISE_PATTERNS: tuple[str, ...] = (
     "w3notifications",
     "events and classes",
@@ -44,7 +45,9 @@ SENDER_NOISE_PATTERNS: tuple[str, ...] = (
 )
 
 # Subject patterns that are recurring broadcasts regardless of sender.
-# Matched case-insensitively as a substring of the normalized subject.
+# Matched case-insensitively as whole phrases (word boundaries) of the
+# normalized subject, so a hand-written subject that merely contains the same
+# letters inside larger words is not caught.
 SUBJECT_NOISE_PATTERNS: tuple[str, ...] = (
     "today on w3",
     "class status as of",
@@ -85,6 +88,16 @@ def direction(email: dict[str, Any]) -> str:
     return "out" if "sent" in folder or "已发送" in folder else "in"
 
 
+def _phrase_in(haystack: str, phrase: str) -> bool:
+    """Case-insensitive whole-phrase match that never hits inside a larger word.
+
+    'ollama' must not filter a person named Ollamason, and 'ibm community'
+    must not match inside 'cn.ibm.communal' — hence word boundaries on both
+    ends of the escaped phrase.
+    """
+    return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", haystack.lower()) is not None
+
+
 def strict_noise_reason(email: dict[str, Any]) -> str | None:
     """Filter only categories safe to classify without semantic ownership judgment."""
     subject = str(email.get("subject", "")).strip().lower()
@@ -95,12 +108,13 @@ def strict_noise_reason(email: dict[str, Any]) -> str | None:
         if fragment in subject:
             return reason
     # Broadcast senders: recurring newsletters/digests, never a person's mail.
-    sender = str(email.get("sender", "")).strip().lower()
+    sender = str(email.get("sender", "")).strip()
+    sender_probe = f"{extract_display_name(sender)} {extract_email_address(sender)}".lower()
     for pattern in SENDER_NOISE_PATTERNS:
-        if pattern in sender:
+        if _phrase_in(sender_probe, pattern):
             return f"broadcast sender ({pattern})"
     for pattern in SUBJECT_NOISE_PATTERNS:
-        if pattern in subject:
+        if _phrase_in(subject, pattern):
             return f"recurring broadcast subject ({pattern})"
     return None
 

@@ -22,13 +22,13 @@ recurring_tasks:
     trigger: email
     schedule: "monthly on email notice"
     email_trigger:
-      from: "Yu Jie Ai <aiyujie@cn.ibm.com>"
+      from: "Yu Jie Ai <ayjaiayj@cn.ibm.com>"
       subject_keywords: ["BUR", "BUR Review", "Function Team Update"]
     priority: P1
     category: Management
     geo: China
     note: "Triggered upon receiving monthly BUR review meeting invitation / update notice from Yu Jie Ai. Suggest creating task T### - I&D BUR Review - <Month YYYY>."
-    last_completed: ""
+    last_completed: "2026-10"
     last_period: "2026-10"
 
   - id: R002
@@ -49,7 +49,10 @@ recurring_tasks:
     upload_folder: "https://ibm.ent.box.com/folder/368947686653"
     note: "1) Download raw report zip and Credential Priority Certs (T2G) to Downloads; 2) Run script: py -3 assistant_brain/scripts/split_lk_report_by_focal.py '<zip_path>'; 3) Script automatically handles password decryption (HC: learningreportYYYYMM, others: learning-report), HC mapping, and generates 6 sector workbooks with 4 sheets (T2G, Industry Badge, Language, T40); 4) Upload output files to upload_folder; 5) Send Outlook notification email to focals (cc Fei Ye)"
     script: "py -3 assistant_brain/scripts/split_lk_report_by_focal.py \"<zip_or_folder>\""
-    last_completed: "2026-10"
-    last_period: "2026-09"
+    last_completed: "2026-11"
+    last_period: "2026-10"
+    # 2026-11-04: the October 2026 run (T170) was missing — the Nov 1 schedule boundary produced no task
+    # because last_completed was already 2026-10 (that recorded the September report, delivered Oct 16).
+    # Open instance: T170-lk-learning-report-october-2026.md (created 2026-11-04).
 ```
 

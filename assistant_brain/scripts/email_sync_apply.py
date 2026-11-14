@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -23,7 +24,13 @@ from jsonschema.exceptions import SchemaError
 
 from manage_ignore_candidates import add_candidate, cleanup_candidates, load_pool
 from shared_config import BRAIN_DIR, configure_utf8_stdio
-from update_task import TaskUpdateError, find_task_file, plan_task_update
+from update_task import (
+    TaskUpdateError,
+    find_task_file,
+    plan_task_update,
+    restrict_to_authority,
+    validate_authority,
+)
 
 configure_utf8_stdio()
 
@@ -34,8 +41,41 @@ DEFAULT_METADATA_FILE = SYNC_RESULTS_DIR / "latest-meta.json"
 DEFAULT_CANDIDATES_FILE = SYNC_RESULTS_DIR / "latest-candidates.json"
 DEFAULT_IGNORE_FILE = SYNC_RESULTS_DIR / "ignore_candidates.json"
 DEFAULT_APPLIED_FILE = SYNC_RESULTS_DIR / "latest-applied.json"
+DEFAULT_ASK_PLAN_FILE = SYNC_RESULTS_DIR / "latest-ask-plan.json"
+DEFAULT_ASK_APPLIED_FILE = SYNC_RESULTS_DIR / "latest-ask-applied.json"
 DEFAULT_SCHEMA_FILE = BRAIN_DIR / "formats" / "email_sync_plan.schema.json"
 SCHEMA_VERSION = 1
+# One ask line is one commitment. Past this length a line carries several
+# obligations at once, which makes "close exactly this one" impossible: the
+# apply step matches asks by substring, so a 900-character paragraph can only
+# be closed whole. The cap is enforced here, not in prose, because a style rule
+# in a prompt is not a guarantee (2026-11-11: 41 of 113 open asks were >300
+# chars, longest 927).
+ASK_TEXT_MAX = 300
+# Default is autonomous on purpose. TASK_WORKFLOW.md step 3a requires the email
+# sync to maintain Contacts/RACI/Scope/Exclude/Tags, so tightening the default
+# would silently retire a documented workflow. needs_review is an operator's
+# explicit, auditable tightening (ASSISTANT_AUTHORITY=needs_review), chosen
+# after reading the deferred list — never the default.
+DEFAULT_EMAIL_SYNC_AUTHORITY = "autonomous"
+AUTHORITY_ENV_VAR = "ASSISTANT_AUTHORITY"
+
+
+def resolve_authority(environ: dict[str, str] | None = None) -> str:
+    """Authority for this sync run: ASSISTANT_AUTHORITY, else autonomous.
+
+    An unset or blank variable must keep the historical behaviour; an invalid
+    value is a configuration error, not something to silently ignore.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get(AUTHORITY_ENV_VAR, "") or "").strip()
+    if not raw:
+        return DEFAULT_EMAIL_SYNC_AUTHORITY
+    return validate_authority(raw)
+
+
+# Resolved once at import so a run has one authority for all task updates.
+EMAIL_SYNC_AUTHORITY = resolve_authority()
 
 
 class SyncPlanError(ValueError):
@@ -76,11 +116,68 @@ def _schema_error_path(error: Any) -> str:
     return path
 
 
+_ASKS_SECTION = re.compile(r"^## Asks\s*$(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+_TIMELINE_SECTION = re.compile(r"^## Timeline\s*$(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+
+
+def _section_bullets(content: str, pattern: re.Pattern[str]) -> list[str]:
+    """Bullet lines of one `##` section, raw and stripped of leading space.
+
+    Used to record what a write actually did: the summary diffs the pre-sync
+    Asks lines against the task file on disk, so the report must carry the
+    *before* image, not the planned intent.
+    """
+    match = pattern.search(content)
+    if not match:
+        return []
+    return [line.strip() for line in match.group(1).splitlines() if line.strip().startswith("- ")]
+
+
+def _validate_ask_lengths(plan: dict[str, Any]) -> None:
+    for index, update in enumerate(plan["task_updates"]):
+        asks = update.get("asks") or {}
+        for field in ("add_my_actions", "add_waiting"):
+            for position, ask in enumerate(asks.get(field) or []):
+                text = str(ask.get("text", "")).strip()
+                if len(text) > ASK_TEXT_MAX:
+                    raise SyncPlanError(
+                        f"task_updates[{index}].asks.{field}[{position}] is {len(text)} chars "
+                        f"(max {ASK_TEXT_MAX}); one ask is one commitment — split it into separate lines"
+                    )
+
+
+def _validate_asks_only(plan: dict[str, Any]) -> None:
+    """An ask-only plan may touch the Asks section and nothing else.
+
+    The reconciler runs after the classifier has already applied, so any other
+    mutation in its plan would be a second, unchecked write of the same fields
+    (and a second timeline entry for the same email).
+    """
+    if plan.get("ignore"):
+        raise SyncPlanError("An ask-only plan must not contain ignore entries")
+    if plan.get("unresolved"):
+        raise SyncPlanError("An ask-only plan must not contain unresolved entries")
+    for index, update in enumerate(plan["task_updates"]):
+        if update.get("timeline") is not None:
+            raise SyncPlanError(
+                f"task_updates[{index}].timeline must be null in an ask-only plan "
+                "(the timeline was already written by the classifier)"
+            )
+        for section in ("fields", "tags", "contacts", "raci", "notes", "current_state"):
+            if update.get(section):
+                raise SyncPlanError(
+                    f"task_updates[{index}].{section} is not allowed in an ask-only plan"
+                )
+        if not update.get("asks"):
+            raise SyncPlanError(f"task_updates[{index}] has no asks to apply")
+
+
 def validate_plan_shape(
     plan: dict[str, Any],
     *,
     schema: dict[str, Any] | None = None,
     schema_path: Path = DEFAULT_SCHEMA_FILE,
+    asks_only: bool = False,
 ) -> None:
     """Validate the published JSON Schema, then enforce cross-record invariants."""
     active_schema = schema if schema is not None else _read_json(schema_path, dict, "Plan schema")
@@ -116,6 +213,10 @@ def validate_plan_shape(
     unresolved_entry_ids = [item["entry_id"].strip() for item in plan.get("unresolved", [])]
     if len(unresolved_entry_ids) != len(set(unresolved_entry_ids)):
         raise SyncPlanError("unresolved must not contain duplicate entry_id values")
+
+    _validate_ask_lengths(plan)
+    if asks_only:
+        _validate_asks_only(plan)
 
 
 def _snapshot_index(snapshot: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -204,9 +305,10 @@ def build_application(
     ignore_file: Path,
     schema: dict[str, Any] | None = None,
     review_entry_ids: set[str] | None = None,
+    asks_only: bool = False,
 ) -> tuple[dict[Path, bytes], dict[str, Any]]:
     """Validate the complete plan and return staged file payloads plus its report."""
-    validate_plan_shape(plan, schema=schema)
+    validate_plan_shape(plan, schema=schema, asks_only=asks_only)
     if metadata.get("schema_version") != SCHEMA_VERSION:
         raise SyncPlanError(f"Snapshot metadata schema_version must be {SCHEMA_VERSION}")
     if not isinstance(metadata.get("stale"), bool):
@@ -226,6 +328,7 @@ def build_application(
     task_entry_ids: set[str] = set()
     ignore_entry_ids: set[str] = set()
     task_states: dict[Path, str] = {}
+    task_originals: dict[Path, str] = {}
     task_reports: list[dict[str, Any]] = []
     evaluated_paths: dict[str, Path] = {}
 
@@ -239,6 +342,7 @@ def build_application(
             raise SyncPlanError(f"evaluated_tasks contains duplicate references to {task_file.name}")
         evaluated_paths[task_ref] = task_file
         task_states[task_file] = content
+        task_originals[task_file] = content
 
     # Plan every task change in memory first. Repeated updates to one task are
     # evaluated sequentially but written once.
@@ -254,20 +358,34 @@ def build_application(
                     f"Archived task {task_file.name} is read-only during email sync; create/reopen an active task first"
                 )
             original = task_states[task_file]
-            updated, change_report = plan_task_update(original, update)
+            # Email-derived changes are the low-authority case described in
+            # SYSTEM_PROMPT.md: timeline, asks, tags, due/EPD only. Anything
+            # wider is deferred for the user instead of written silently. The
+            # gate is applied outside plan_task_update so the plain two-argument
+            # planning call (and callers that mock it) stay intact.
+            planned, planned_report = plan_task_update(original, update)
+            updated, change_report = restrict_to_authority(
+                original, update, planned, planned_report["changes"], EMAIL_SYNC_AUTHORITY
+            )
         except (FileNotFoundError, OSError, TaskUpdateError) as exc:
             raise SyncPlanError(f"Invalid task_updates[{index}]: {exc}") from exc
         task_states[task_file] = updated
         entry_id = str(update["source"]["entry_id"]).strip()
         task_entry_ids.add(entry_id)
-        task_reports.append({
+        task_report = {
             "task": str(update["task"]),
             "file": task_file.relative_to(BRAIN_DIR.parent).as_posix()
             if task_file.is_relative_to(BRAIN_DIR.parent) else str(task_file),
             "entry_id": entry_id,
             "updated": change_report["updated"],
             "changes": change_report["changes"],
-        })
+        }
+        deferred = change_report.get("deferred") or []
+        if deferred:
+            # Report what the authority level refused, so the summary can tell
+            # the user "these were left for you" instead of silently dropping it.
+            task_report["deferred"] = deferred
+        task_reports.append(task_report)
 
     try:
         pool = load_pool(ignore_file, strict=True)
@@ -315,6 +433,14 @@ def build_application(
     payloads: dict[Path, bytes] = {}
     for task_file, updated in task_states.items():
         current = task_file.read_text(encoding="utf-8")
+        if current != task_originals[task_file]:
+            # Another writer (editor, update_task.py in another session) touched
+            # the file while the plan was being validated. Writing the planned
+            # content would silently revert it, so refuse and re-classify.
+            raise SyncPlanError(
+                f"Task file {task_file.name} changed on disk while the plan was validated; "
+                "re-run the classifier against the current task files"
+            )
         if updated != current:
             payloads[task_file] = updated.encode("utf-8")
 
@@ -324,8 +450,31 @@ def build_application(
         payloads[ignore_file] = _json_bytes(new_pool)
 
     changes_by_file: dict[str, list[str]] = {}
+    deferred_by_file: dict[str, list[str]] = {}
     for item in task_reports:
         changes_by_file.setdefault(item["file"], []).extend(item["changes"])
+        deferred_by_file.setdefault(item["file"], []).extend(item.get("deferred", []))
+
+    # What the write actually did, per task, taken from the file text before and
+    # after rather than from the plan. The summary diffs `asks_before` against
+    # the task file on disk, so a plan entry that the apply step silently
+    # deduplicated cannot be reported as a change that never happened.
+    touched_tasks = {str(update.get("task", "")) for update in plan["task_updates"]}
+    task_changes: dict[str, dict[str, Any]] = {}
+    for task_ref, task_file in evaluated_paths.items():
+        if task_ref not in touched_tasks:
+            continue
+        before = task_originals[task_file]
+        after = task_states[task_file]
+        before_timeline = _section_bullets(before, _TIMELINE_SECTION)
+        after_timeline = _section_bullets(after, _TIMELINE_SECTION)
+        before_timeline_set = set(before_timeline)
+        task_changes[task_ref] = {
+            "asks_before": _section_bullets(before, _ASKS_SECTION),
+            "asks_after": _section_bullets(after, _ASKS_SECTION),
+            "timeline_added": [line for line in after_timeline if line not in before_timeline_set],
+        }
+
     evaluated_reports = []
     for task_ref, task_file in evaluated_paths.items():
         relative = task_file.relative_to(BRAIN_DIR.parent).as_posix() if task_file.is_relative_to(BRAIN_DIR.parent) else str(task_file)
@@ -334,7 +483,21 @@ def build_application(
             "file": relative,
             "updated": task_file in payloads,
             "changes": changes_by_file.get(relative, []),
+            "deferred": deferred_by_file.get(relative, []),
         })
+
+    # Deferred changes must be readable by a human, not just countable: the
+    # summary layer reports task_updates[].changes, so a deferred-and-forgotten
+    # change is the failure mode this line exists to prevent.
+    deferred_summary_lines: list[str] = []
+    for item in task_reports:
+        if item.get("deferred"):
+            deferred_summary_lines.append(f"{item['task']}: {', '.join(item['deferred'])}")
+    for item in evaluated_reports:
+        if item.get("deferred") and not any(
+            line.startswith(f"{item['task']}:") for line in deferred_summary_lines
+        ):
+            deferred_summary_lines.append(f"{item['task']}: {', '.join(item['deferred'])}")
 
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -343,6 +506,7 @@ def build_application(
         "snapshot_stale": bool(metadata.get("stale")),
         "evaluated_tasks": evaluated_reports,
         "task_updates": task_reports,
+        "task_changes": task_changes,
         "ignored": ignored_reports,
         "unresolved": unresolved_reports,
         "audit": {
@@ -351,7 +515,10 @@ def build_application(
             "task_updates_requested": len(task_reports),
             "ignore_candidates_added": len(ignored_reports),
             "unresolved_count": len(unresolved_reports),
+            "deferred_count": sum(len(item.get("deferred", [])) for item in task_reports),
+            "deferred_summary": deferred_summary_lines,
         },
+        "authority": EMAIL_SYNC_AUTHORITY,
     }
     return payloads, report
 
@@ -366,6 +533,7 @@ def apply_plan(
     schema_file: Path = DEFAULT_SCHEMA_FILE,
     tasks_dir: Path | None = None,
     candidates_file: Path | None = None,
+    asks_only: bool = False,
 ) -> dict[str, Any]:
     plan = _read_json(plan_file, dict, "Plan")
     schema = _read_json(schema_file, dict, "Plan schema")
@@ -377,7 +545,7 @@ def apply_plan(
             f"Snapshot content hash {actual_snapshot_id} does not match metadata snapshot_id {metadata_snapshot_id}"
         )
     review_entry_ids = None
-    if candidates_file is not None:
+    if candidates_file is not None and not asks_only:
         candidates = _read_json(candidates_file, dict, "Candidates")
         if str(candidates.get("snapshot_id", "")).strip() != metadata_snapshot_id:
             raise SyncPlanError(
@@ -396,6 +564,7 @@ def apply_plan(
         ignore_file=ignore_file,
         schema=schema,
         review_entry_ids=review_entry_ids,
+        asks_only=asks_only,
     )
     payloads[applied_file] = _json_bytes(report)
     _stage_and_commit(payloads)
@@ -411,6 +580,12 @@ def _build_apply_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ignore-file", default=str(DEFAULT_IGNORE_FILE))
     parser.add_argument("--applied-file", default=str(DEFAULT_APPLIED_FILE))
     parser.add_argument("--schema-file", default=str(DEFAULT_SCHEMA_FILE))
+    parser.add_argument(
+        "--asks-only",
+        action="store_true",
+        help="Apply a reconciler ask plan: timeline must be null, only Asks may change, "
+        "write the report to a separate file (default latest-ask-applied.json)",
+    )
     return parser
 
 
@@ -418,17 +593,36 @@ def _parse_apply_args(argv: list[str]) -> argparse.Namespace:
     return _build_apply_parser().parse_args(argv)
 
 
+def _resolve_ask_only_paths(plan_file: Path, applied_file: Path) -> tuple[Path, Path]:
+    """Where an ask-only run reads its plan and writes its report.
+
+    The second pass must never overwrite the classifier's report: that report
+    carries the timeline and field changes the summary reads. A caller that
+    passed an explicit non-default path keeps it.
+    """
+    if applied_file == DEFAULT_APPLIED_FILE:
+        applied_file = DEFAULT_ASK_APPLIED_FILE
+    if plan_file == DEFAULT_PLAN_FILE:
+        plan_file = DEFAULT_ASK_PLAN_FILE
+    return plan_file, applied_file
+
+
 def main() -> None:
     args = _parse_apply_args(sys.argv[1:])
+    plan_file = Path(args.plan_file)
+    applied_file = Path(args.applied_file)
+    if args.asks_only:
+        plan_file, applied_file = _resolve_ask_only_paths(plan_file, applied_file)
     try:
         report = apply_plan(
-            Path(args.plan_file),
+            plan_file,
             Path(args.snapshot_file),
             Path(args.metadata_file),
             Path(args.ignore_file),
-            Path(args.applied_file),
+            applied_file,
             schema_file=Path(args.schema_file),
             candidates_file=Path(args.candidates_file),
+            asks_only=args.asks_only,
         )
     except (OSError, SyncPlanError) as exc:
         print(f"Email sync plan rejected: {exc}", file=sys.stderr)

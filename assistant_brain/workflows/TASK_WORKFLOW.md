@@ -12,8 +12,10 @@
 
 **Trigger:** User requests new task, email action item detected
 
+**Not every email becomes a task (Marlon, 2026-11-03).** A one-off reply that closes the loop in a single message (fill a row in someone's table, answer a question, confirm attendance) should just be sent — no new task file. Mint a new T### only when at least one is true: ongoing multi-step work; something owed to someone past today; a record genuinely needed later (budget decision, vendor commitment, approval trail). If an existing task already owns the topic, note the reply in its Timeline instead.
+
 **Steps:**
-1. Determine next Task ID (auto-incremented from highest existing T-number in task files)
+1. Determine next Task ID (auto-incremented from highest existing T-number across **both** `assistant_brain/tasks/T*.md` **and** `assistant_brain/tasks/history/*/T*.md` — archived tasks still own their numbers; scanning only active tasks reuses a taken ID)
 2. Extract keywords from content (see [Keyword Extraction Rules](#keyword-extraction-rules))
 3. Match to process template (see [PROCESS_WORKFLOW](PROCESS_WORKFLOW.md)): **READ the matched process file in `assistant_brain/process/{geo}/{process}.md`** → extract RACI roles, process steps, key rules, and email templates.
 3a. **Define boundaries** → Write a positive one-line `Scope` statement describing only what belongs in the task. Add the mandatory `Exclude` field for what does not belong; use `—` only when there is genuinely no exclusion. Check active tasks for vendor/geo/topic overlap and sharpen both tasks' Scope/Exclude boundaries when needed. Never encode exclusions as `NOT ...` inside Scope.
@@ -102,8 +104,9 @@
 3. If task has "Recurring Task ID" → Update recurring_tasks.md "last_completed"
 4. Add `**Completed:** {date}` to frontmatter
 5. Move task file to `tasks/history/{YYYY}-Q{n}/` (quarter determined by completion date)
-6. Ask user: "Draft notification email to [stakeholders]?"
-7. If yes → Follow [EMAIL_WORKFLOW](EMAIL_WORKFLOW.md) to draft and send
+6. **Extract durable facts into memory** — before the file leaves the active set, scan Contacts, Notes and the timeline for business facts that must outlive the task: vendor relationships and purchases (PO numbers, exam vouchers, exam accounts, supplier-side ledgers), long-lived commitments or account states. Each becomes one memory file in `assistant_brain/memory/` (frontmatter `type: fact`) plus an index line in `MEMORY.md` — **in full detail** (every PO/PR number, amount, date, contact: Outlook keeps only one year of email and vendor ledgers can be lost, so the memory is the permanent archive); note at the end of the task file which facts were extracted. If nothing qualifies, skip silently. (What belongs here is defined in the system prompt's Agent Memory section — behavior/process guidance never goes to memory; it belongs in workflows/skills.)
+7. Ask user: "Draft notification email to [stakeholders]?"
+8. If yes → Follow [EMAIL_WORKFLOW](EMAIL_WORKFLOW.md) to draft and send
 
 ---
 

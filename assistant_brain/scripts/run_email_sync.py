@@ -10,8 +10,9 @@ The wrapper is intentionally conservative for agent/Codex execution:
 - validate Outlook JSON before replacing the stable input snapshot
 - stage snapshot, metadata, structured evidence, and diagnostic output together; promote only after success
 - accept a verified empty Outlook result as a valid fresh snapshot by default
-- block overlapping top-level fetches; a lock older than FETCH_LOCK_MAX_AGE_SECONDS
-  is treated as abandoned (e.g. a killed process) and ignored
+- block overlapping top-level fetches with an exclusively-created lock file (a plain
+  check-then-write on the run state cannot stop two processes that both pass the check);
+  a lock older than FETCH_LOCK_MAX_AGE_SECONDS is treated as abandoned and taken over
 - on any failure, stop without touching the last good snapshot (no fallback)
 
 Usage:
@@ -170,6 +171,47 @@ def ensure_single_fetch_allowed(run_state_path: Path, *, now: datetime | None = 
         f"(started {age_seconds}s ago, run_id={run_id}). "
         f"Wait for it to finish; the lock expires after {FETCH_LOCK_MAX_AGE_SECONDS}s."
     )
+
+
+def _fetch_lock_path(run_state_path: Path) -> Path:
+    return run_state_path.with_name(run_state_path.name + ".lock")
+
+
+def acquire_fetch_lock(lock_path: Path, *, max_age_seconds: int = FETCH_LOCK_MAX_AGE_SECONDS) -> None:
+    """Claim the fetch lock through an exclusive file create.
+
+    `ensure_single_fetch_allowed` reads the run state before writing it, so two
+    processes starting together can both pass it. An O_EXCL ("x") create is
+    decided by the filesystem: exactly one process wins. A stale lock (killed
+    process) is removed once and retried; the retry loser then sees a fresh
+    lock and is blocked correctly.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            with lock_path.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "run_id": uuid.uuid4().hex,
+                    "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }))
+            return
+        except FileExistsError:
+            try:
+                age_seconds = max(0, int(time.time() - lock_path.stat().st_mtime))
+            except OSError:
+                age_seconds = max_age_seconds  # vanished between check and stat; treat as stale
+            if age_seconds < max_age_seconds:
+                raise RuntimeError(
+                    "Overlapping email-sync fetch blocked: another top-level fetch is still active "
+                    f"(lock age {age_seconds}s). "
+                    f"Wait for it to finish; the lock expires after {max_age_seconds}s."
+                )
+            lock_path.unlink(missing_ok=True)
+    raise RuntimeError("Could not acquire the email-sync fetch lock after clearing a stale lock")
+
+
+def release_fetch_lock(lock_path: Path) -> None:
+    lock_path.unlink(missing_ok=True)
 
 
 def _stage_path(path: Path, label: str) -> Path:
@@ -558,8 +600,12 @@ def main() -> None:
     run_state_path.parent.mkdir(parents=True, exist_ok=True)
 
     run_id = ""
+    lock_path = _fetch_lock_path(run_state_path)
+    lock_acquired = False
     try:
         ensure_single_fetch_allowed(run_state_path)
+        acquire_fetch_lock(lock_path)
+        lock_acquired = True
         run_id = uuid.uuid4().hex
         _write_run_state(run_state_path, {
             "schema_version": 1,
@@ -607,6 +653,9 @@ def main() -> None:
             _write_run_state(run_state_path, current_state)
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
+    finally:
+        if lock_acquired:
+            release_fetch_lock(lock_path)
 
 
 if __name__ == "__main__":

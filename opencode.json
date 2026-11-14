@@ -11,7 +11,13 @@
   "agent": {
     "email-classifier": {
       "mode": "subagent",
-      "description": "Single-pass Email Sync Sub-Agent for BrainClaw - reads sync results, performs intelligent semantic matching, and executes task updates via update_task.py."
+      "description": "BrainClaw email-sync classifier (first pass) - reads latest-candidates.json, semantically matches every review item to active tasks, writes latest-plan.json, applies it once via email_sync_apply.py, and writes latest-mail-notes.json for the summary. Never fetches mail, never edits task files directly, never writes a summary.",
+      "prompt": "Read `assistant_brain/agents/email-classifier.md` completely and follow it as the single authoritative SOP. Do not maintain instructions here."
+    },
+    "ask-reconciler": {
+      "mode": "subagent",
+      "description": "BrainClaw email-sync ask auditor (second pass) - for every task the classifier touched, reads the full Asks section plus that task's emails, decides which asks to add or close, writes latest-ask-plan.json and applies it with `email_sync_apply.py --asks-only`. Never fetches, never touches the timeline or any field.",
+      "prompt": "Read `assistant_brain/agents/ask-reconciler.md` completely and follow it as the single authoritative SOP. Do not maintain instructions here."
     }
   }
 }

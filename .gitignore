@@ -71,6 +71,7 @@ assistant_brain/scripts/*
 !assistant_brain/scripts/check_links.py
 !assistant_brain/scripts/dashboard.py
 !assistant_brain/scripts/doctor.py
+!assistant_brain/scripts/draft_state.py
 !assistant_brain/scripts/email_sync.py
 !assistant_brain/scripts/email_sync_candidates.py
 !assistant_brain/scripts/email_sync_catalog.py

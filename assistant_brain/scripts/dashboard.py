@@ -7,7 +7,9 @@ from datetime import datetime, date, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from shared_config import BRAIN_DIR, PROJECT_ROOT, STALE_THRESHOLDS, scan_tasks, configure_utf8_stdio
+from shared_config import (BRAIN_DIR, PROJECT_ROOT, stale_threshold, scan_tasks,
+                           configure_utf8_stdio, parse_ask_line, ask_is_closed,
+                           _parse_date_field)
 
 configure_utf8_stdio()
 
@@ -84,7 +86,7 @@ def _parse_date_str(raw: str):
             return date.fromisoformat(m.group(1)), raw[len(m.group(1)):]
         except ValueError:
             pass
-    m2 = re.match(r'^([A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4})', raw)
+    m2 = re.match(r'^([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})', raw)
     if m2:
         try:
             d = datetime.strptime(m2.group(1), '%a %b %d, %Y').date()
@@ -103,7 +105,7 @@ def _parse_due_date(raw: str):
             return date.fromisoformat(m.group(1))
         except ValueError:
             pass
-    m2 = re.match(r'([A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4})', raw)
+    m2 = re.match(r'([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})', raw)
     if m2:
         try:
             return datetime.strptime(m2.group(0), '%a %b %d, %Y').date()
@@ -138,23 +140,15 @@ def parse_asks_from_file(content: str):
                 section = None
             continue
 
+        ask = parse_ask_line(line)
+        if ask is None or ask.direction != section or ask_is_closed(line):
+            continue
         if section == 'out':
-            # Only unchecked items
-            m = re.match(r'^- \[ \] (.+?) 🎯 (?:(?:to )?(.+?): )?(.+)$', line)
-            if m:
-                target = f"{m.group(2)} | " if m.group(2) else ""
-                asks_out.append(f"{_format_ask_date(m.group(1))} |🎯| {target}{m.group(3)}")
-        elif section == 'in':
-            # Skip struck-through
-            if line.strip().startswith('- ~~'):
-                continue
-            # Skip checked/completed items
-            if line.strip().startswith('- [x]'):
-                continue
-            m = re.match(r'^- (.+?) ⏳ (?:(.+?): )?(.+)$', line)
-            if m:
-                source = f"{m.group(2)} | " if m.group(2) else ""
-                asks_in.append(f"{_format_ask_date(m.group(1))} |⏳| {source}{m.group(3)}")
+            target = f"{ask.person} | " if ask.person else ""
+            asks_out.append(f"{_format_ask_date(ask.due)} |🎯| {target}{ask.what}")
+        else:
+            source = f"{ask.person} | " if ask.person else ""
+            asks_in.append(f"{_format_ask_date(ask.due)} |⏳| {source}{ask.what}")
 
     return asks_out, asks_in
 
@@ -279,7 +273,7 @@ def compute_overdue_days(due_str: str, today: date):
 
 
 def is_task_stale(t, today_date):
-    threshold = STALE_THRESHOLDS.get(t.priority or "P3", 10)
+    threshold = stale_threshold(t.priority)
     task_path = PROJECT_ROOT / t.path
     content = safe_read(task_path)
     if not content:
@@ -302,7 +296,335 @@ def count_stale_tasks(tasks, today_date):
     return count
 
 
-def format_brief(tasks, skills, processes_grouped, contacts, today, recurring_due, events=None, compact=False):
+def need_you_items(tasks, today, recurring_due) -> list:
+    """Tasks that are actually stuck, and on whom.
+
+    The old rule looked at the task's own Due and at Blocked status. Both were
+    wrong as an "am I needed?" test: every Q4 delivery shares the same
+    quarter-end Due, so the list missed the real blockers (6 tasks had an
+    overdue ask while only 1 appeared here), and it reported a deferred
+    workshop as urgent because its plan date had passed.
+
+    An ask that is past its date is the honest signal, because it names a
+    person and a piece of work. Each row says which side is late:
+
+      mine  — I owe it, nobody gates it, do it or drop it
+      theirs — they owe it; a nudge is the whole action
+
+    A task with no overdue ask is not listed, however close its Due is.
+    """
+    today_date = today.date() if hasattr(today, "date") else today
+    items = []
+
+    rows = []
+    for task in tasks:
+        if task.parent:
+            continue
+        parsed = _parse_task_asks(task)
+        if parsed is None:
+            continue
+        mine = parsed.get("owed_overdue", 0)
+        theirs = parsed.get("waiting_overdue", 0)
+        if not mine and not theirs:
+            continue
+        rows.append((-(mine + theirs), task, mine, theirs))
+
+    for _score, task, mine, theirs in sorted(rows, key=lambda r: r[0]):
+        parts = []
+        if mine:
+            parts.append("mine {}".format(mine))
+        if theirs:
+            parts.append("theirs {}".format(theirs))
+        items.append("- {} — overdue: {}".format(_task_link(task), ", ".join(parts)))
+
+    for rt in recurring_due:
+        items.append("- \u26a0\ufe0f Recurring due: {} — {} (create it via TASK_WORKFLOW.md)".format(rt.id, rt.name))
+
+    return items
+
+
+def _parse_task_asks(task: Task) -> dict | None:
+    """Per-task ask counts and progress, read from the task file.
+
+    parse_task_file is imported lazily: followup imports shared_config, and a
+    module-level import here would make dashboard <-> followup a cycle.
+    """
+
+    from followup import parse_task_file
+
+    content = safe_read(PROJECT_ROOT / task.path)
+    if not content:
+        return None
+    try:
+        parsed = parse_task_file(content)
+    except Exception:
+        return None
+
+    today_date = date.today()
+
+    def due_of(ask: dict) -> date | None:
+        m = re.search(r'\{Due:\s*([^}]+?)\s*\}', ask.get('date', ''))
+        return _parse_date_field(m.group(1)) if m else None
+
+    def overdue(asks) -> int:
+        return sum(1 for a in asks if (d := due_of(a)) and d < today_date)
+
+    asks_out = parsed.get('asks_out') or []
+    asks_in = parsed.get('asks_in') or []
+
+    def overdue_people(asks) -> list:
+        names = []
+        for a in asks:
+            d = due_of(a)
+            if d and d < today_date:
+                person = (a.get('person') or '').strip()
+                if person and person not in names:
+                    names.append(person)
+        return names
+
+    # "Where did this stop?" is the timeline's last event, not the Current State
+    # list: that list holds standing facts (EPD number, LDM, course dates) whose
+    # checkboxes are almost never ticked, so a "0/7 steps" reading is noise. The
+    # timeline is the only record that always moves.
+    timeline = parsed.get('timeline_entries') or []
+    # followup.py warns a timeline is not strictly newest-first, so the
+    # entries are ordered here before slicing. The newest three are then
+    # printed oldest-first: a reader wants the story to move forward and end
+    # at where the task actually stands.
+    def _when(entry):
+        raw = (entry.get('date') or '').strip()
+        parsed_date = _parse_date_field(raw)
+        return parsed_date.isoformat() if parsed_date else raw
+    ordered = sorted(timeline, key=_when)
+    recent = []
+    for entry in ordered[-3:]:
+        recent.append({
+            'date': (entry.get('date') or '').strip(),
+            'tag': (entry.get('tag') or '').strip(),
+            'text': (entry.get('description') or '').strip(),
+        })
+    last = recent[-1] if recent else {}
+    last_date = last.get('date', '')
+    last_text = last.get('text', '')
+    last_tag = last.get('tag', '')
+
+    return {
+        'owed_rows': [
+            {
+                'person': (a.get('person') or '').strip(),
+                'what': (a.get('what') or '').strip(),
+                'due': (a.get('date') or '').strip(),
+                'overdue': bool((d := due_of(a)) and d < today_date),
+            }
+            for a in asks_out
+        ],
+        'waiting_rows': [
+            {
+                'person': (a.get('person') or '').strip(),
+                'what': (a.get('what') or '').strip(),
+                'due': (a.get('date') or '').strip(),
+                'overdue': bool((d := due_of(a)) and d < today_date),
+            }
+            for a in asks_in
+        ],
+        'owed_overdue': overdue(asks_out),
+        'waiting_overdue': overdue(asks_in),
+        'waiting_people': overdue_people(asks_in),
+        'owed_first': next((a.get('what', '') for a in asks_out
+                            if (d := due_of(a)) and d < today_date), ''),
+        'recent': recent,
+        'last_date': last_date,
+        'last_tag': last_tag,
+        'last_text': last_text,
+    }
+
+
+def task_ask_lines(task, indent="  ", width=110) -> list:
+    """The task's open asks, both directions, with who owes whom.
+
+    A timeline says what happened; it does not say who is holding the task up.
+    T153 waits on David Jones, and only after that can Zhao Xiang Wang be
+    chased — that relationship lives in the ask lists, not the timeline.
+    """
+    parsed = _parse_task_asks(task) or {}
+    owed = parsed.get('owed_rows') or []
+    waiting = parsed.get('waiting_rows') or []
+    if not owed and not waiting:
+        return []
+    out = []
+    for row in waiting:
+        who = row['person'] or 'someone'
+        text = row['what']
+        if len(text) > width:
+            text = text[:width - 3].rstrip() + '...'
+        flag = ' [overdue]' if row['overdue'] else ''
+        out.append(indent + "WAIT  " + who + ": " + text + flag)
+    for row in owed:
+        who = row['person'] or 'me'
+        text = row['what']
+        if len(text) > width:
+            text = text[:width - 3].rstrip() + '...'
+        flag = ' [overdue]' if row['overdue'] else ''
+        out.append(indent + "MINE  " + who + ": " + text + flag)
+    return out
+
+
+def task_history_lines(task, indent="  ", width=150, entries=3) -> list:
+    """The task's three most recent timeline entries, oldest first.
+
+    A task id and a due date say nothing about where the work stopped. The
+    timeline is the only record that moves (Current State holds standing
+    facts whose boxes are rarely ticked), so each task line carries its
+    last few events.
+    """
+    parsed = _parse_task_asks(task) or {}
+    rows = parsed.get('recent') or []
+    if not rows:
+        return [f"{indent}(no timeline activity recorded)"]
+    out = []
+    for row in rows[:entries]:
+        text = row['text']
+        if len(text) > width:
+            text = text[:width - 3].rstrip() + '...'
+        tag = ('[' + row['tag'] + '] ') if row.get('tag') else ''
+        out.append(f"{indent}{row['date']} {tag}{text}")
+    return out
+
+
+def _display_title(title: str) -> str:
+    """Drop a geo suffix the surrounding heading already states.
+
+    Every China task ends in "— China" and every one appears under
+    "### 🇨🇳 China", so the suffix repeats the heading on every row.
+    """
+    for suffix in (" — China", " — Philippines", " — India", " — Global"):
+        if title.endswith(suffix):
+            return title[: -len(suffix)]
+    return title
+
+
+def _task_link(task: Task) -> str:
+    """A task id that is always linked to its file.
+
+    SYSTEM_PROMPT.md forbids showing a bare T###: the user cannot recall a task
+    from its number, so every mention carries the title and the path.
+    """
+    return f"[{task.id}]({task.path}) {_display_title(task.title)}"
+
+
+def format_taskboard_default(tasks, today, recurring_due=None) -> str:
+    """What is on me, grouped by when it falls due.
+
+    This is the view the user asked for when opening the assistant: the work
+    that is theirs, in the order it is late — not a catalogue of every task.
+    Only MY asks appear; what someone else owes me is a chase, a different
+    action, and `pending` lists it.
+
+    `--full` renders the whole inventory instead (every task, both ask
+    directions, its last three events).
+    """
+    from shared_config import _parse_date_field
+
+    today_date = today.date() if hasattr(today, "date") else today
+    buckets = {"late": [], "today": [], "week": [], "undated": []}
+
+    for task in tasks:
+        if task.parent:
+            continue
+        parsed = _parse_task_asks(task) or {}
+        for row in (parsed.get("owed_rows") or []):
+            raw = row.get("due") or ""
+            match = re.search(r"\{Due:\s*([^}]+?)\s*\}", raw)
+            value = match.group(1) if match else raw
+            when = _parse_date_field(value) if value else None
+            entry = (task, row.get("what") or "", row.get("person") or "", when)
+            if when is None:
+                buckets["undated"].append(entry)
+                continue
+            delta = (when - today_date).days
+            if delta < 0:
+                buckets["late"].append(entry)
+            elif delta == 0:
+                buckets["today"].append(entry)
+            elif delta <= 7:
+                buckets["week"].append(entry)
+
+    buckets["late"].sort(key=lambda e: e[3])
+    buckets["week"].sort(key=lambda e: e[3])
+
+    total = sum(len(v) for v in buckets.values())
+    head = "## Today \u2014 {} | {} things on me".format(today_date.strftime("%a %b %d, %Y"), total)
+    out = [head, ""]
+
+    def render(label, rows, show_date):
+        if not rows:
+            return
+        out.append("### {} ({})".format(label, len(rows)))
+        for task, what, person, when in rows:
+            line = "- " + _task_link(task)
+            if person:
+                line += " — " + person
+            out.append(line)
+            # The history is what makes the line actionable: without it the
+            # reader sees a task name and an instruction, and has to open the
+            # file to learn what happened. Two entries are enough to place it.
+            for hist_line in task_history_lines(task, indent="    ", entries=2, width=130):
+                out.append(hist_line)
+            body = what
+            if len(body) > 150:
+                body = body[:147].rstrip() + "..."
+            if show_date and when:
+                body += "  [due " + when.strftime("%a %b %d") + "]"
+            out.append("    -> " + body)
+        out.append("")
+
+    render("\U0001F534 Late", buckets["late"], True)
+    render("\U0001F4C5 Today", buckets["today"], False)
+    render("\U0001F5D3 This week", buckets["week"], True)
+    render("\u2753 No date", buckets["undated"], False)
+
+    if not total:
+        out.append("Nothing with my name on it. `pending` lists what others owe me.")
+        out.append("")
+
+    out.append("---")
+    out.append("")
+    out.append("\U0001F4A1 `taskboard --full` for every task \u00b7 `pending` for what others owe")
+    return "\n".join(out)
+
+
+def run_recurring(today):
+    """Scheduled work that has come due.
+
+    Split out of startup deliberately: a missed monthly report happened because
+    the due check was tied to one command nobody was obliged to run.
+    """
+    tasks, _, _, recurring_ids_in_use = load_tasks_with_asks()
+    content = safe_read(BRAIN_DIR / "recurring_tasks.md")
+    recurring = parse_recurring_tasks(content) if content else []
+    due = check_recurring_due(recurring, tasks, today.date(), recurring_ids_in_use)
+
+    if not due:
+        print("## Recurring: nothing due ({} defined)".format(len(recurring)))
+        return
+
+    print("## \u26a0\ufe0f Recurring due ({} of {})".format(len(due), len(recurring)))
+    print("")
+    for rt in due:
+        print("- **{}** \u2014 {}".format(rt.id, rt.name))
+        print("  last_completed: {} \u00b7 schedule: {}".format(rt.last_completed or "-", rt.schedule))
+        print("  \u2192 create it via TASK_WORKFLOW.md")
+
+
+def format_inventory(tasks, skills, processes_grouped, contacts, today, recurring_due, events=None,
+                     compact=False, show_asks=False):
+    """The full listing: every active task, grouped by geo then priority.
+
+    This is the "take stock of everything" view. It is deliberately NOT what
+    runs at startup: injecting a 33-line snapshot into the conversation makes
+    the agent answer from stale data after any task file changes. Retrieve this
+    on demand instead.
+    """
     date_str = today.strftime('%A %b %d, %Y %H:%M')
     lines = []
 
@@ -313,76 +635,61 @@ def format_brief(tasks, skills, processes_grouped, contacts, today, recurring_du
         if m:
             user_name = m.group(1).strip()
 
-    lines.append(f"## ✅ Ready | {date_str} | User: {user_name} | OS: Windows 11")
+    lines.append(f"## ✅ Ready | {date_str} | {user_name}")
     lines.append("")
 
-    # Info lines
-    skills_str = ' · '.join(f'`{s}`' for s in skills) if skills else '(none)'
-    lines.append(f"Skills: {skills_str}")
-
-    if isinstance(processes_grouped, dict):
-        lines.append("Processes:")
-        for geo in sorted(processes_grouped.keys()):
-            flag = FLAG_MAP.get(geo, "🌐")
-            proc_list = ' · '.join(f'`{p}`' for p in sorted(processes_grouped[geo]))
-            lines.append(f"  - {flag} {geo}: {proc_list}")
-    else:
-        # Fallback if processes is passed as flat list
-        proc_str = ' · '.join(f'`{p}`' for p in processes_grouped) if processes_grouped else '(none)'
-        lines.append(f"Processes: {proc_str}")
-
-    contact_str = ' · '.join(f'`{c}`' for c in contacts)
-    lines.append(f"Contacts: {contact_str}")
-
-    # Task counts
-    master_count = sum(1 for t in tasks if not t.parent)
-    sub_count = sum(1 for t in tasks if t.parent)
-    all_tasks_flat = tasks
-    overdue_count = sum(1 for t in all_tasks_flat if compute_overdue_days(t.due, today.date()))
-    owed_out = sum(len(t.asks_out) for t in all_tasks_flat)
-    owed_in = sum(len(t.asks_in) for t in all_tasks_flat)
-
-    stale_count = count_stale_tasks(all_tasks_flat, today.date())
-
-    if sub_count:
-        counts = f"Tasks: {len(all_tasks_flat)} active ({master_count} master · {sub_count} subtasks)"
-    else:
-        counts = f"Tasks: {len(all_tasks_flat)} active"
-    if overdue_count:
-        counts += f" · {overdue_count} overdue"
-    if stale_count:
-        counts += f" · ⚠️ {stale_count} stale"
-    if owed_out:
-        counts += f" · {owed_out} owed"
-    if owed_in:
-        counts += f" · {owed_in} waiting"
-    lines.append(counts)
-
-    # Recurring due warnings
-    if recurring_due:
+    # "Need you" first: it answers "does anything need me now?" before any
+    # static inventory does. An empty list renders nothing at all.
+    needs = need_you_items(tasks, today, recurring_due)
+    if needs:
+        lines.append(f"### 🎯 Needs you ({len(needs)})")
+        lines.extend(needs)
         lines.append("")
-        for rt in recurring_due:
-            lines.append(f"⚠️ Recurring due: {rt.id} - {rt.name}")
+        lines.append("---")
+        lines.append("")
+
+    # Static inventory (Skills / Processes / Contacts) is deliberately NOT
+    # printed: it is identical on every run and says nothing about what to
+    # do next. `processes` lists them on request.
+
+    # The script does NOT decide what to do first. Every attempt at it was
+    # wrong for the same reason (Due is a quarter boundary shared by every Q4
+    # delivery; dates scraped out of prose are written half a dozen ways), and
+    # a wrong order is worse than none because it has to be double-checked.
+    # The facts are printed; the ordering is the reader's call.
+
+        lines.append("")
+
+    # Counts, but only the ones that name a next action. The old line mixed
+    # four numbers with no owner: "18 owed / 23 waiting" told nobody what to
+    # do. What matters is how many are already late and where to look.
+    late_mine = 0
+    late_theirs = 0
+    for t in tasks:
+        if t.parent:
+            continue
+        parsed = _parse_task_asks(t) or {}
+        late_mine += parsed.get("owed_overdue", 0)
+        late_theirs += parsed.get("waiting_overdue", 0)
+    overdue_asks = late_mine + late_theirs
+
+    head = "Tasks: {}".format(len(tasks))
+    if overdue_asks:
+        head += " · {} asks late ({} mine, {} theirs)".format(overdue_asks, late_mine, late_theirs)
+    else:
+        head += " · nothing late"
+    lines.append(head)
+    if overdue_asks:
+        lines.append("⚠️ `pending` lists every open ask by task")
 
     lines.append("")
     lines.append("---")
     lines.append("")
+    lines.append("---")
+    lines.append("")
 
-    # Recent events
-    if events:
-        display_events = events[:5] if compact else events
-        lines.append(f"### Recent Events ({len(display_events)} of {len(events)})" if compact else f"### Recent Events ({len(events)})")
-        lines.append("")
-        for ev in display_events:
-            fixed_line = re.sub(
-                r'\]\(\./(.+?)\)',
-                r'](assistant_brain/tasks/\1)',
-                ev.raw_line
-            )
-            lines.append(fixed_line)
-        lines.append("")
-        lines.append("---")
-        lines.append("")
+    # Recent events are deliberately NOT printed: the email sync summary
+    # already reports what arrived, and `events` renders the list on request.
 
     # Group by country
     geo_groups = {}
@@ -444,12 +751,22 @@ def format_brief(tasks, skills, processes_grouped, contacts, today, recurring_du
                 task_line = format_task_line(t, today.date())
                 lines.append(task_line)
 
-                # Asks
-                for ask in t.asks_out:
-                    lines.append(f"  - {ask}")
-                for ask in t.asks_in:
-                    lines.append(f"  - {ask}")
-                # Warn if open task has no pending items and no subtasks with pending
+                # Asks: counts by default, full lines with --full. Every open
+                # ask under every task was the largest block of the output and
+                # duplicated what `pending` and `status T###` exist to show.
+                if show_asks:
+                    for hist_line in task_history_lines(t, indent="  ", entries=3):
+                        lines.append(hist_line)
+                    for ask in t.asks_out:
+                        lines.append(f"  - {ask}")
+                    for ask in t.asks_in:
+                        lines.append(f"  - {ask}")
+                        lines.append(f"  - {ask}")
+                else:
+                    for hist_line in task_history_lines(t, indent="  ", entries=3):
+                        lines.append(hist_line)
+                    for ask_line in task_ask_lines(t, indent="  "):
+                        lines.append(ask_line)
                 if not t.asks_in and not t.asks_out and not t.subtasks:
                     lines.append("  - ⚠️ **no pending** — add an active item to `Waiting on Others`")
 
@@ -464,10 +781,16 @@ def format_brief(tasks, skills, processes_grouped, contacts, today, recurring_du
 
                     sub_line = format_task_line(sub, today.date(), indent="  ")
                     lines.append(sub_line)
-                    for ask in sub.asks_out:
-                        lines.append(f"    - {ask}")
-                    for ask in sub.asks_in:
-                        lines.append(f"    - {ask}")
+                    if show_asks:
+                        for ask in sub.asks_out:
+                            lines.append(f"    - {ask}")
+                        for ask in sub.asks_in:
+                            lines.append(f"    - {ask}")
+                    else:
+                        for hist_line in task_history_lines(sub, indent="    ", entries=2):
+                            lines.append(hist_line)
+                    for ask_line in task_ask_lines(t, indent="  "):
+                        lines.append(ask_line)
                     if not sub.asks_in and not sub.asks_out:
                         lines.append("    - ⚠️ **no pending** — add an active item to `Waiting on Others`")
 
@@ -475,7 +798,7 @@ def format_brief(tasks, skills, processes_grouped, contacts, today, recurring_du
 
     lines.append("---")
     lines.append("")
-    lines.append("💡 `status T###` · `pending` · `pending out` · `pending in` · `before {person}` · `review` · `taskboard`")
+    lines.append("💡 `pending` · `pending T154` · `status T###` · `events` · `recurring`")
 
     return '\n'.join(lines)
 
@@ -500,7 +823,10 @@ def format_task_line(task: Task, today: date, indent: str = "") -> str:
     else:
         due_str = ""
 
-    return f"{indent}- {prefix}{icon} [{task.id}]({task.path}) {task.title}{master_suffix} {due_str}".rstrip()
+    # The group heading already says which geo this is, so a title ending in
+    # "— China" repeats it on every row.
+    title = _display_title(task.title)
+    return f"{indent}- {prefix}{icon} [{task.id}]({task.path}) {title}{master_suffix} {due_str}".rstrip()
 
 
 # --- Pending Views Formatting ---
@@ -517,14 +843,68 @@ def _collect_asks_by_task(tasks, direction):
     return grouped
 
 
-def _render_ask_section(lines, grouped, arrow, count):
+def _ask_due_date(ask_text: str):
+    """The due date inside a rendered ask line, or None.
+
+    Ask lines are rendered as "<date> |🎯| <what>" (or |⏳|), where <date>
+    is either a real date or TBD. Only a real date can be compared with today.
+    """
+    head = str(ask_text).split('|')[0].strip()
+    parsed, _ = _parse_date_str(head)
+    return parsed
+
+
+def _render_ask_section(lines, grouped, arrow, count, today=None):
+    """Render asks grouped by task, overdue ones first and marked.
+
+    Before this, every ask printed in file order and the reader had to compare
+    each date against today by eye. "Which of these is late?" is the question
+    the list exists to answer, so the answer is now part of the line.
+    """
     if not grouped:
         lines.append("(none)")
         return
+
+    today_date = None
+    if today is not None:
+        today_date = today.date() if hasattr(today, 'date') else today
+
+    overdue, later = [], []
     for t, asks in grouped:
-        lines.append(f"- [{t.id}]({t.path}) {t.title}")
+        od, lt = [], []
         for ask in asks:
-            lines.append(f"  - {ask}")
+            d = _ask_due_date(ask)
+            if today_date and d and d < today_date:
+                od.append((ask, (today_date - d).days))
+            else:
+                lt.append(ask)
+        if od:
+            overdue.append((t, od))
+        if lt:
+            later.append((t, lt))
+
+    def render(rows, mark_overdue):
+        for t, asks in rows:
+            lines.append(f"- [{t.id}]({t.path}) {t.title}")
+            for item in asks:
+                if mark_overdue:
+                    ask, days = item
+                    lines.append(f"  - ⚠️ **{days}d overdue** — {ask}")
+                else:
+                    lines.append(f"  - {item}")
+
+    if overdue:
+        n = sum(len(a) for _, a in overdue)
+        lines.append(f"### 🔴 Overdue ({n})")
+        lines.append("")
+        render(overdue, True)
+        lines.append("")
+
+    if later:
+        if overdue:
+            lines.append("### ⏳ Not yet due")
+            lines.append("")
+        render(later, False)
     lines.append("")
 
 
@@ -543,7 +923,7 @@ def _count_stale_tasks(tasks, today):
         if ask_date:
             try:
                 days = (today_date - ask_date).days
-                threshold = STALE_THRESHOLDS.get(t.priority, 10)
+                threshold = stale_threshold(t.priority)
                 if days > threshold:
                     count += 1
             except ValueError:
@@ -551,28 +931,76 @@ def _count_stale_tasks(tasks, today):
     return count
 
 
-def format_pending_all(tasks, today):
-    lines = []
+def format_pending_all(tasks, today, only_task=None):
+    """Every open ask, grouped by task, with both directions in one block.
+
+    The two directions are two ends of one chain, so separating them hid the
+    thing that matters: T154's "apply for 20 trainer slots" cannot start until
+    Zhao Xiang Wang sends the nomination list, and both lines belong to the
+    same task. Read apart, the list looked like 18 things to do; read together,
+    it shows which of them are waiting on the other line above them.
+    """
     date_str = today.strftime('%a %b %d, %Y')
-    lines.append(f"## Pending Asks | {date_str}")
+    today_date = today.date() if hasattr(today, 'date') else today
+    title = (f"## Pending — {only_task.upper()} | {date_str}"
+             if only_task else f"## Pending | {date_str}")
+    lines = [title, ""]
+
+    if only_task:
+        wanted = only_task.strip().upper()
+        tasks = [t for t in tasks
+                 if t.id.upper() == wanted or t.id.upper().lstrip('T') == wanted.lstrip('T')]
+
+    by_task = {}
+    for t in tasks:
+        rows = []
+        for ask in t.asks_out:
+            rows.append(('out', ask))
+        for ask in t.asks_in:
+            rows.append(('in', ask))
+        if rows:
+            by_task[t.id] = (t, rows)
+
+    def sort_key(tid):
+        _, rows = by_task[tid]
+        overdue = 0
+        for _, ask in rows:
+            d = _ask_due_date(ask)
+            if d and d < today_date:
+                overdue += 1
+        return (-overdue, tid)
+
+    total_out = sum(1 for tid in by_task for k, _ in by_task[tid][1] if k == 'out')
+    total_in = sum(1 for tid in by_task for k, _ in by_task[tid][1] if k == 'in')
+    lines.append(f"{len(by_task)} tasks · {total_out} owed by me · {total_in} waiting on others")
     lines.append("")
 
-    grouped_out = _collect_asks_by_task(tasks, 'out')
-    grouped_in = _collect_asks_by_task(tasks, 'in')
-    count_out = sum(len(asks) for _, asks in grouped_out)
-    count_in = sum(len(asks) for _, asks in grouped_in)
+    if not by_task:
+        if only_task:
+            lines.append(f"no open asks on {only_task.upper()} (or no such active task)")
+        else:
+            lines.append("(no open asks)")
+        return '\n'.join(lines)
 
-    lines.append(f"### 🎯 My Actions ({count_out})")
-    lines.append("")
-    _render_ask_section(lines, grouped_out, "🎯", count_out)
-
-    lines.append(f"### ⏳ Waiting on Others ({count_in})")
-    lines.append("")
-    _render_ask_section(lines, grouped_in, "⏳", count_in)
-
-    stale_count = _count_stale_tasks(tasks, today)
-    if stale_count:
-        lines.append(f"💡 {stale_count} task(s) past follow-up threshold — say \"follow up\" to draft chase emails.")
+    for tid in sorted(by_task, key=sort_key):
+        t, rows = by_task[tid]
+        late = []
+        for kind, ask in rows:
+            d = _ask_due_date(ask)
+            if d and d < today_date:
+                late.append((today_date - d).days)
+        head = f"- [{t.id}]({t.path}) {t.title}"
+        if late:
+            head += f"  — {max(late)}d overdue"
+        lines.append(head)
+        for kind, ask in rows:
+            mark = '🎯' if kind == 'out' else '⏳'
+            d = _ask_due_date(ask)
+            flag = ''
+            if d and d < today_date:
+                flag = f"⚠️ {(today_date - d).days}d — "
+            body = ask.replace('|🎯| ', '').replace('|⏳| ', '')
+            lines.append(f"  {mark} {flag}{body}")
         lines.append("")
 
     return '\n'.join(lines)
@@ -586,7 +1014,7 @@ def format_pending_out(tasks, today):
 
     lines.append(f"## 🎯 My Actions ({count}) | {date_str}")
     lines.append("")
-    _render_ask_section(lines, grouped, "🎯", count)
+    _render_ask_section(lines, grouped, "🎯", count, today)
 
     return '\n'.join(lines)
 
@@ -599,7 +1027,7 @@ def format_pending_in(tasks, today):
 
     lines.append(f"## ⏳ Waiting on Others ({count}) | {date_str}")
     lines.append("")
-    _render_ask_section(lines, grouped, "⏳", count)
+    _render_ask_section(lines, grouped, "⏳", count, today)
 
     stale_count = _count_stale_tasks(tasks, today)
     if stale_count:
@@ -730,7 +1158,7 @@ def parse_timeline_from_file(content: str) -> list:
                 entries.append({"date": m.group(1), "tag": m.group(2), "desc": m.group(3)})
                 continue
             # Match new format: - **Mon Jun 09, 2026** [tag]: desc
-            m2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4})\*\*\s*\[(.+?)\]:?\s*(.+)$', line)
+            m2 = re.match(r'^- \*\*([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2}, \d{4})(?:[^*]*)\*\*\s*\[(.+?)\]:?\s*(.+)$', line)
             if m2:
                 try:
                     d = datetime.strptime(m2.group(1), '%a %b %d, %Y').date()
@@ -807,7 +1235,7 @@ def format_digest(tasks, events, today, days=7, since_date=None):
             try:
                 last_date = date.fromisoformat(last_date_str)
                 priority = t.priority or "P3"
-                threshold = STALE_THRESHOLDS.get(priority, 10)
+                threshold = stale_threshold(priority)
                 days_inactive = (end_date - last_date).days
                 if days_inactive > threshold:
                     stale_tasks.append((t, days_inactive, priority))
@@ -1085,9 +1513,16 @@ def format_timesheet(tasks, today, days=7, since_date=None, total_hours=40.0, hi
 
     total_weight = sum(tw["weight"] for tw in task_weights)
 
+    # Round to the nearest half hour, but never round a task that HAS activity
+    # down to zero. Python's round() uses banker's rounding, so a raw 0.25
+    # became round(0.5)/2 == 0.0 and the task appeared in the timesheet with
+    # no hours at all. 0.25 is the only value that trips this (0.75 -> 1.0,
+    # 1.25 -> 1.5), so the floor of 0.5 keeps the list honest without
+    # inflating the total: the adjustment loop below takes the surplus back
+    # from the largest allocation.
     for tw in task_weights:
         raw_hours = (tw["weight"] / total_weight) * total_hours
-        tw["hours"] = round(raw_hours * 2) / 2  # round to 0.5
+        tw["hours"] = max(0.5, round(raw_hours * 2) / 2)
 
     # Adjust rounding remainder
     allocated = sum(tw["hours"] for tw in task_weights)
@@ -1197,10 +1632,13 @@ def run_processes(today):
 def main():
     parser = argparse.ArgumentParser(description='BrainClaw task dashboard')
     parser.add_argument('command', nargs='?', default='startup',
-                        choices=['startup', 'pending', 'pending-out', 'pending-in', 'taskboard', 'events', 'digest', 'timesheet', 'processes'],
+                        choices=['startup', 'pending', 'taskboard',
+                                 'events', 'digest', 'timesheet', 'processes', 'recurring'],
                         help='Command to run (default: startup)')
     parser.add_argument('filter', nargs='?', default='all',
                         help='Filter for events command: all, created, closed, blocked')
+    parser.add_argument('--full', action='store_true',
+                        help='Startup: list every open ask and every recent event, not counts')
     parser.add_argument('--days', type=int, default=7,
                         help='Number of days to cover for digest (default: 7)')
     parser.add_argument('--since', type=str, default=None,
@@ -1213,8 +1651,8 @@ def main():
 
     if args.command in (None, 'startup', 'taskboard'):
         run_startup(args, today)
-    elif args.command in ('pending', 'pending-out', 'pending-in'):
-        run_pending(args.command, today)
+    elif args.command == 'pending':
+        run_pending(today, args)
     elif args.command == 'events':
         run_events(args.filter, today)
     elif args.command == 'digest':
@@ -1223,20 +1661,24 @@ def main():
         run_timesheet(args, today)
     elif args.command == 'processes':
         run_processes(today)
+    elif args.command == 'recurring':
+        run_recurring(today)
 
 
-def run_pending(mode, today):
-    tasks, _, _, _ = load_tasks_with_asks()  # last_task_id, recurring_ids unused
+def run_pending(today, args=None):
+    """Every open ask, both directions, grouped by task.
 
-    # Only use top-level tasks (subtasks are nested inside)
+    There used to be pending-out and pending-in as separate commands. They were
+    the two ends of one chain — a task waiting on someone else is usually the
+    same task where I owe the next move — so reading them apart hid the
+    relationship. One view, two directions, no mode flag.
+    """
+    tasks, _, _, _ = load_tasks_with_asks()
     top_tasks = [t for t in tasks if not t.parent]
-
-    if mode == 'pending':
-        print(format_pending_all(top_tasks, today))
-    elif mode == 'pending-out':
-        print(format_pending_out(top_tasks, today))
-    elif mode == 'pending-in':
-        print(format_pending_in(top_tasks, today))
+    only = getattr(args, 'filter', None) if args else None
+    if only in ('all', None):
+        only = None
+    print(format_pending_all(top_tasks, today, only_task=only))
 
 
 def run_startup(args, today):
@@ -1275,9 +1717,13 @@ def run_startup(args, today):
             if name and name != 'Process':
                 processes_grouped.setdefault(current_geo, []).append(name)
 
-    # Output brief
-    brief = format_brief(tasks, skills, processes_grouped, contacts, today, recurring_due, events, compact=False)
-    print(brief)
+    # taskboard without --full answers the daily question: what is on me,
+    # grouped by when it falls due. --full renders the inventory instead.
+    if getattr(args, "full", False):
+        print(format_inventory(tasks, skills, processes_grouped, contacts, today,
+                               recurring_due, events, compact=False, show_asks=True))
+    else:
+        print(format_taskboard_default(tasks, today, recurring_due))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,8 @@ class QualityGateTests(unittest.TestCase):
 ### Waiting on Others
 - {Due: Mon Sep 21, 2026} ⏳ Casey: Approve
 ## Timeline
-- **2026-09-19** [email-in] Update received
+- **2026-10-18** [email-in] Second update received
+- **2026-09-19** [created] Task created
 ## Current State
 - [ ] Review update
 """
@@ -90,10 +92,9 @@ class QualityGateTests(unittest.TestCase):
         self.assertEqual("Email", parsed["category"])
         self.assertEqual("Global", parsed["geo"])
         self.assertTrue(parsed["timeline_entries"])
+        self.assertEqual("2026-10-18", parsed["last_timeline_date"])
 
     def test_stale_fallback_prefers_requester_when_no_open_ask(self) -> None:
-        import followup
-
         content = """**Category:** Meeting
 **Geo:** China
 ## Contacts
@@ -220,6 +221,7 @@ class QualityGateTests(unittest.TestCase):
             ROOT / "assistant_brain" / "process" / "process.schema.json",
             ROOT / "assistant_brain" / "formats" / "task_file.schema.json",
             ROOT / "assistant_brain" / "prompts" / "SYSTEM_PROMPT.md",
+            ROOT / "assistant_brain" / "ENVIRONMENT.md",
         ]
         for directory in (SCRIPTS, ROOT / "assistant_brain" / "workflows", ROOT / "tests"):
             candidates.extend(
@@ -244,6 +246,33 @@ class QualityGateTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, result.returncode, result.stderr.decode(errors="replace"))
+
+    def test_draft_state_runs_with_non_utf8_parent_console(self) -> None:
+        """draft_state.py sits on the send path: a UnicodeEncodeError under a cp1252
+        console would look like a refused send, so it must run there like its peers.
+
+        Uses a repo-local scratch directory rather than tempfile: the platform temp
+        area is not writable under this sandbox, which is what the environmental
+        failures elsewhere in this suite are.
+        """
+        scratch = ROOT / ".pytest_tmp" / "quality_gate_draft_state"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        draft = scratch / "draft.html"
+        draft.write_text("<html><body>draft</body></html>", encoding="utf-8")
+        for arguments, expected in (
+            (["mark", str(draft), "presented"], 0),
+            (["mark", str(draft), "approved"], 0),
+            (["check", str(draft)], 0),
+        ):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "draft_state.py"), *arguments],
+                cwd=ROOT,
+                capture_output=True,
+                env={**__import__("os").environ, "PYTHONIOENCODING": "cp1252"},
+                check=False,
+            )
+            self.assertEqual(expected, result.returncode, result.stderr.decode(errors="replace"))
 
     def test_validator_runs_with_non_utf8_parent_console(self) -> None:
         result = subprocess.run(

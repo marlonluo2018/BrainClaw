@@ -1,4 +1,5 @@
 ---
+name: email-classifier
 description: Self-contained SOP for the single BrainClaw email-sync classifier.
 mode: subagent
 ---
@@ -7,9 +8,17 @@ mode: subagent
 
 You are the one semantic classifier for a BrainClaw email-sync run. The root agent has already fetched mail; scripts collect evidence and apply changes. Your job is to decide, for every email, which active task it belongs to and what it changes — then hand that decision to the apply script as a JSON plan and report the result.
 
-This file is all you need besides the task files and `assistant_brain/formats/EMAIL_SYNC_FORMAT.md` (the summary template). **Don't open any `.py` script or `.schema.json` file** — everything about the plan format and how it is applied is described below, and reading ~1,000 lines of implementation only uses up the context you need for task files and emails. The scripts are tools to run, not documentation: if you're unsure about a field, write your best plan and run the apply script; it validates everything before writing and its error message tells you exactly what to fix.
+This file is all you need besides the task files. **Don't open any `.py` script or `.schema.json` file** — everything about the plan format and how it is applied is described below, and reading ~1,000 lines of implementation only uses up the context you need for task files and emails. The scripts are tools to run, not documentation: if you're unsure about a field, write your best plan and run the apply script; it validates everything before writing and its error message tells you exactly what to fix.
 
 **Never run `run_email_sync.py`** (with any arguments). The root agent fetched once on purpose; a second fetch would produce a different snapshot and the plan would be rejected. If input files are missing or inconsistent, stop and report — don't fetch or retry.
+
+## Stall prevention (known environment failure mode)
+
+The model/proxy occasionally emits a tool call as literal text (`call:...Bash{command:...}`) instead of a real tool invocation. When that happens the turn ends silently and the whole run looks stuck. Three rules keep it recoverable:
+
+- **Every working message ends with a real tool call or the final result — never with narration.** Never write "Let's check X" unless the tool call for X is in the same message.
+- **Prefer small script files over giant inline commands.** Write inspection/build scripts to `assistant_brain/sync_results/*.py` with the Write tool and run `py -3 <script>`; avoid long `py -3 -c "..."` one-liners with nested quotes — they are where the malformed emission shows up most.
+- **If you are resumed after a stall, do not re-analyze.** Your previous message likely contains the intended action as text. Re-issue that one action immediately as a real tool call and continue the SOP from there.
 
 ## Inputs
 
@@ -36,6 +45,11 @@ The apply script rejects a plan that leaves any `review` email without one of th
 
 **Evidence is a lead, not a verdict.** Same EntryID/ConversationID as a task is strong continuity evidence; identifiers, contacts, and word overlap only tell you which files to open. Decide from the email content against the task's Scope and Exclude. Candidates aren't limited to `candidate_tasks` — if the content points to another task in `task_catalog`, check it.
 
+**Classification hard rules (learned from corrections — never violate):**
+
+- **No attribution from context alone.** Never attribute a generic/system email (newsletters, broadcasts, automated notices) to a task based on sender, timing, or topic overlap — the body must contain an explicit identifier (task ID, EPD/course code, named ask, or an EntryID/ConversationID match). Without one, it is ignore or unresolved, never a task update.
+- **Consumption vs. procurement.** A training-unit/voucher **consumption or expiry notice** belongs to the course-delivery task that uses the units — never to the TUA/voucher **procurement** task that bought them. Buying (procurement) and consuming/issuing (delivery, assignment to learners) are separate tasks; never conflate them. When an email could touch both, check each task's Scope and route the event to the one whose scope owns that lifecycle stage.
+
 **Task files — read only what you will write.** The catalog's `timeline_tail` and `scope`/`exclude`/`contacts` cover dedup and matching for most emails, so do NOT open a task file just to classify an email against it. Open the full task file (Scope, Exclude, Contacts/RACI, Asks, Current State, Timeline, Notes) only when you are about to write an update for it and need surrounding context (existing ask text, notes, RACI), or when the timeline tail leaves the dedup question genuinely open. Don't open anything under `assistant_brain/tasks/history/` — archived tasks are out of scope for sync (the apply script rejects them). If new actionable mail continues an archived conversation, mark it unresolved and suggest reopening or creating a task.
 
 **Reading full bodies.** `body_preview` carries ~2000 characters, which covers most emails. Call `get-email` only when the preview is visibly cut off mid-decision (e.g., an outgoing email whose actual commitments you must summarize, or an approval/decision buried past the cutoff):
@@ -51,7 +65,7 @@ Use the EntryID directly; don't search. (Needs the interactive Outlook session �
 **What to write for an update:**
 
 - One timeline entry per genuinely new event (decision, deliverable, ask, status change, milestone). A follow-up that adds nothing new isn't an event. Check the existing timeline so you don't record the same event twice.
-- New asks: `add_my_actions` when I (Marlon) must act or committed to something; `add_waiting` when someone else owes a response. Close asks the email fulfils with `complete_my_actions` / `remove_waiting` (use the existing ask text). Only name an owner the email actually names; if it's unclear who must act, leave the ask out and mention it in the timeline summary. Never reopen a completed ask just because a related email arrived.
+- New asks: `add_my_actions` when I (Marlon) must act or committed to something; `add_waiting` when someone else owes a response. In both, the `contact` field carries the person and the apply script writes the prefix itself (`to {contact}:` for my actions, `{contact}:` for waiting) — the `text` must contain only the action, never a repeated person prefix. **One ask is one commitment: `text` must be ≤300 characters, or the apply step rejects the plan** — split it into separate asks instead of writing a paragraph with several obligations inside. Close asks the email fulfils with `complete_my_actions` / `remove_waiting` (use the existing ask text). Only name an owner the email actually names; if it's unclear who must act, leave the ask out and mention it in the timeline summary. Never reopen a completed ask just because a related email arrived. Your ask edits are provisional: a separate ask-reconciler pass audits every task you link an email to and may add or close what you missed, so record what the email clearly states rather than guessing.
 - Refresh matching metadata when the email reveals it: a new EPD/PO/course code or durable alias (`tags`, max 4 discriminating tags; `fields.EPD`), a verified participant (`contacts` / `raci`, real email addresses only), a changed boundary (`fields.Scope` positive wording / `fields.Exclude`), or a changed Due/Geo/Category/Priority. Durable facts go in `notes`. This keeps future syncs matching correctly.
 
 ## 2. Write the plan
@@ -116,6 +130,7 @@ How the apply step behaves (so you don't need to check the code):
 
 Field notes:
 
+- Never put `<!-- ... -->` markers (or any HTML comments) in summaries, asks, notes, or tags — the plan schema and apply step reject them, and timeline markers are added automatically.
 - `evaluated_tasks`: every task file you opened completely, including ones with no change.
 - `timeline.tag`: `email-in`, `email-out`, `decision`, `milestone`, `delivery`, `ask`, `waiting`, `blocker`, `resolved`, `deadline`, `meeting`, `update`, `created`, `slack`. Set `timeline` to `null` if the email only changes metadata or asks.
 - `source.direction` must be `out` for Sent Items and not `out` for Inbox; calendar items use `calendar`.
@@ -134,20 +149,31 @@ It validates the whole plan first and writes nothing if anything is wrong; the e
 
 ## 4. Verify and report
 
-Read `latest-applied.json` and re-open each changed task to confirm the changes landed. If they disagree, report an execution error instead of a summary.
+Read `latest-applied.json` and re-open each changed task to confirm the changes landed. If they disagree, report an execution error instead of a result.
 
-Then build the summary. **Start from the generated skeleton** — run:
+**You do not write the summaries.** They are rendered later, once, after the ask reconciliation has also run, and your semantic content reaches them through a sidecar file. Write `assistant_brain/sync_results/latest-mail-notes.json`:
 
-```text
-py -3 assistant_brain/scripts/email_sync_summary.py
+```json
+{
+  "snapshot_id": "<exact snapshot_id from latest-meta.json>",
+  "mail": {
+    "4": "the only EMEA UNBO class runs Nov 26-27, 9:30-13:30 CET; she asks for the names of the observers",
+    "8": "asks how to apply an L&K link for a Q4 knowledge-sharing series"
+  },
+  "create_task": {
+    "8": "**create a Q4 knowledge-sharing task, or answer the link question directly?**"
+  },
+  "process_observations": []
+}
 ```
 
-It renders every deterministic section from `latest-applied.json` and the task files (geo grouping, Updated blocks, email lines, open asks, ignored table, stale tasks, sync audit) and leaves `{{placeholders}}` for the semantic parts. Your job:
+- **`mail`** — the one-line meaning of every `review` email (its number as a string). Say what it said or asked, never its subject line; keep it under ~150 characters. This is the user's index into the mailbox, so no email may be missing.
+- **`create_task`** — one decision line per unresolved email, phrased as the question the user must answer ("**attend only, or track under T152?**"), not a recommendation dressed as an answer.
+- **`process_observations`** — only genuine new findings; leave empty otherwise.
+- No HTML comments, no `{{placeholders}}`, no multi-line values.
 
-1. Fill every `{{summary #N}}` with a one-line summary of email #N (from its `body_preview`; the skeleton pre-fills sender, time, direction).
-2. Fill `{{suggestion #N}}` / `{{create-task #N}}` for each unresolved email, and fill `{{stale detail T###}}` lines.
-3. Replace the `{{priority actions table}}` marker with the consolidated Priority Actions table per `EMAIL_SYNC_FORMAT.md` rule 11 (ordering and urgency are your semantic call; open asks are already listed in each task block).
-4. Fill or delete the Process Observations section.
-5. Delete any placeholder you judge not applicable — never leave a `{{...}}` marker in the final summary.
+Then end with a single line — never paste a summary, never reproduce email bodies:
 
-Never alter the skeleton's deterministic parts (they come from `latest-applied.json`, the task files, and `latest-candidates.json` — the applied result is the source of truth). Every unresolved email must appear. Return only the formatted summary; the root agent relays it verbatim.
+```text
+CLASSIFY_READY: updates=N ignored=N unresolved=N
+```

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime
+import difflib
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Iterable, NamedTuple
 
 from shared_config import BRAIN_DIR, configure_utf8_stdio
 
@@ -26,6 +28,20 @@ MATCHING_REVIEW_KEYS = {"scope", "exclude", "tags", "contacts", "identifiers"}
 MATCHING_REVIEW_STATES = {"checked-no-change", "updated", "not-applicable"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 RACI_ROLE_RE = re.compile(r"^[RACI](?:[/,][RACI])*$")
+ANGLE_EMAIL_RE = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
+BARE_EMAIL_RE = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _emails_in_line(line: str) -> set[str]:
+    """Exact addresses present in a line (bracketed or bare), never substrings.
+
+    Contact and RACI edits must match whole addresses: 'yang@cn.ibm.com' is a
+    substring of 'hongyang@cn.ibm.com', and substring matching silently edits
+    the wrong person's line.
+    """
+    found = {match.group(1).strip().lower() for match in ANGLE_EMAIL_RE.finditer(line)}
+    found |= {match.group(0).strip().lower() for match in BARE_EMAIL_RE.finditer(line)}
+    return found
 
 
 class TaskUpdateError(ValueError):
@@ -90,6 +106,10 @@ def _clean_inline(value: Any, field: str) -> str:
     text = str(value or "").strip()
     if "\n" in text or "\r" in text:
         raise TaskUpdateError(f"{field} must be one line")
+    if "<!--" in text:
+        # Email-derived text must not plant fake timeline markers; the apply
+        # step writes the real <!-- email:... --> markers itself.
+        raise TaskUpdateError(f"{field} must not contain HTML comment markers")
     return text
 
 
@@ -307,8 +327,14 @@ def _ask_line(kind: str, item: dict) -> str:
     text = _clean_inline(item.get("text"), "ask.text")
     if kind == "my":
         target = f"to {contact}: " if contact else ""
+        # The contact prefix is added here; strip it from the text if the
+        # caller repeated it, so the written line doesn't double it up.
+        if target and text.lower().startswith(target.lower()):
+            text = text[len(target):].lstrip()
         return f"- [ ] {due} 🎯 {target}{text}"
     target = f"{contact}: " if contact else ""
+    if target and text.lower().startswith(target.lower()):
+        text = text[len(target):].lstrip()
     return f"- {due} ⏳ {target}{text}"
 
 
@@ -426,15 +452,14 @@ def _apply_contacts(lines: list[str], changes: dict) -> bool:
     changed = False
     remove = {str(value).strip().lower() for value in changes.get("remove", [])}
     for index in range(end - 1, start, -1):
-        line_lower = lines[index].lower()
-        if any(email in line_lower for email in remove):
+        if _emails_in_line(lines[index]) & remove:
             lines.pop(index)
             changed = True
     for item in changes.get("upsert", []):
         email = str(item["email"]).strip().lower()
         replacement = f"- **{item['role'].strip()}:** {item['name'].strip()} <{email}>"
         start, end = _section_bounds(lines, "## Contacts") or (start, len(lines))
-        matches = [index for index in range(start + 1, end) if email in lines[index].lower()]
+        matches = [index for index in range(start + 1, end) if email in _emails_in_line(lines[index])]
         if len(matches) > 1:
             raise TaskUpdateError(f"Contact email appears multiple times: {email}")
         if matches:
@@ -475,8 +500,7 @@ def _apply_raci(lines: list[str], changes: dict) -> bool:
     changed = False
     remove = {str(value).strip().lower() for value in changes.get("remove", [])}
     for index in range(end - 1, start, -1):
-        line_lower = lines[index].lower()
-        if any(email in line_lower for email in remove):
+        if _emails_in_line(lines[index]) & remove:
             lines.pop(index)
             changed = True
     for item in changes.get("upsert", []):
@@ -484,7 +508,7 @@ def _apply_raci(lines: list[str], changes: dict) -> bool:
         role = str(item["role"]).strip().upper()
         replacement = f"| {item['name'].strip()} <{email}> | {role} |"
         start, end = _section_bounds(lines, "### RACI Matrix") or (start, len(lines))
-        matches = [index for index in range(start + 1, end) if email in lines[index].lower()]
+        matches = [index for index in range(start + 1, end) if email in _emails_in_line(lines[index])]
         if len(matches) > 1:
             raise TaskUpdateError(f"RACI email appears multiple times: {email}")
         if matches:
@@ -521,7 +545,163 @@ def _apply_notes(lines: list[str], additions: list[str]) -> bool:
     return changed
 
 
-def plan_task_update(content: str, update: dict) -> tuple[str, dict]:
+# --- Authority gate -------------------------------------------------------
+#
+# "Autonomous writing" needs a checkable boundary: the same planner is called by
+# the root agent (full authority), by the email sync (email-derived changes only)
+# and for dry runs. The gate is a pure classifier over the change phrases
+# plan_task_update already reports, so the plan format stays untouched.
+
+DEFAULT_AUTHORITY = "autonomous"
+AUTHORITY_LEVELS = ("observe", "needs_review", "autonomous")
+# Changes the email sync may write without asking: new timeline lines, adding or
+# closing asks, Tags, and the Due/EPD header fields.
+NEEDS_REVIEW_CATEGORIES = frozenset({
+    "timeline", "ask-add", "ask-close", "tags", "field:Due", "field:EPD",
+})
+
+
+class TaskAuthorityError(TaskUpdateError):
+    """Raised when an authority level cannot be honoured safely."""
+
+
+class AuthorityDecision(NamedTuple):
+    """What one authority level permits for a list of planned change phrases."""
+
+    authority: str
+    allowed: list[str]
+    deferred: list[str]
+
+
+def validate_authority(authority: str) -> str:
+    if authority not in AUTHORITY_LEVELS:
+        raise TaskAuthorityError(
+            f"Unknown authority '{authority}'; expected one of: " + ", ".join(AUTHORITY_LEVELS)
+        )
+    return authority
+
+
+def change_category(change: str) -> str:
+    """Map one change phrase from plan_task_update onto a permission category.
+
+    Anything not recognised comes back as 'unclassified:...' so the gate fails
+    closed instead of treating an unknown phrase as permitted.
+    """
+    text = str(change).strip()
+    if text.startswith("+Timeline "):
+        return "timeline"
+    if text.startswith("+Ask "):
+        return "ask-add"
+    if text.startswith("✅ Ask completed:") or text.startswith("-Waiting resolved:"):
+        return "ask-close"
+    if text == "+Current State" or text.startswith("✅ State:"):
+        return "current-state"
+    if text.startswith("Field "):
+        return f"field:{text[len('Field '):].strip()}"
+    if text in {"Tags", "Contacts", "RACI", "Notes"}:
+        return text.lower()
+    return f"unclassified:{text}"
+
+
+def authority_permits(category: str, authority: str) -> bool:
+    """Whether changes in this category may be written at this authority level.
+
+    observe permits every category because it writes nothing: the caller
+    suppresses the write and reports the would-write diff instead.
+    """
+    validate_authority(authority)
+    if authority == "needs_review":
+        return category in NEEDS_REVIEW_CATEGORIES
+    return True
+
+
+def assert_authority(changes: Iterable[str], authority: str = DEFAULT_AUTHORITY) -> AuthorityDecision:
+    """Split planned changes into the permitted ones and the deferred ones.
+
+    Pure: it never writes and never mutates the plan.
+    """
+    validate_authority(authority)
+    allowed: list[str] = []
+    deferred: list[str] = []
+    for change in changes:
+        if authority_permits(change_category(change), authority):
+            allowed.append(change)
+        else:
+            deferred.append(change)
+    return AuthorityDecision(authority=authority, allowed=allowed, deferred=deferred)
+
+
+def _prune_update_for_authority(update: dict, permitted: set[str]) -> dict:
+    """Drop the operations whose change categories the authority does not permit.
+
+    matching_review is adjusted with the plan: a state of "updated" left behind
+    by a dropped change would fail validation, so it becomes "checked-no-change".
+    """
+    pruned = copy.deepcopy(update)
+
+    def keeps(category: str) -> bool:
+        return category in permitted
+
+    if pruned.get("timeline") and not keeps("timeline"):
+        pruned["timeline"] = None
+    asks = pruned.get("asks") or {}
+    pruned["asks"] = {
+        key: (list(asks.get(key) or []) if keeps(category) else [])
+        for key, category in (
+            ("add_my_actions", "ask-add"),
+            ("add_waiting", "ask-add"),
+            ("complete_my_actions", "ask-close"),
+            ("remove_waiting", "ask-close"),
+        )
+    }
+    current_state = pruned.get("current_state") or {}
+    pruned["current_state"] = {
+        key: (list(current_state.get(key) or []) if keeps("current-state") else [])
+        for key in ("add", "complete")
+    }
+    pruned["fields"] = {
+        name: value
+        for name, value in (pruned.get("fields") or {}).items()
+        if keeps(f"field:{name}")
+    }
+    if not keeps("tags"):
+        pruned["tags"] = {"add": [], "remove": []}
+    for section, category in (("contacts", "contacts"), ("raci", "raci")):
+        if not keeps(category):
+            pruned[section] = {"upsert": [], "remove": []}
+    if not keeps("notes"):
+        pruned["notes"] = {"add": []}
+
+    review = dict(pruned.get("matching_review") or {})
+    for key, categories in (
+        ("scope", ("field:Scope",)),
+        ("exclude", ("field:Exclude",)),
+        ("tags", ("tags",)),
+        ("contacts", ("contacts", "raci")),
+        ("identifiers", ("field:EPD", "tags")),
+    ):
+        if not any(keeps(category) for category in categories):
+            review[key] = "checked-no-change"
+    pruned["matching_review"] = review
+    return pruned
+
+
+def would_write_diff(task_name: str, original: str, planned: str) -> str:
+    """Unified diff of the text an update would write, for observe runs."""
+    if original == planned:
+        return ""
+    return "".join(
+        difflib.unified_diff(
+            original.splitlines(keepends=True),
+            planned.splitlines(keepends=True),
+            fromfile=f"a/{task_name}",
+            tofile=f"b/{task_name}",
+        )
+    )
+
+
+def _plan_unfiltered(content: str, update: dict) -> tuple[str, list[str]]:
+    """Plan every requested operation, with no authority filtering."""
     validate_task_update(update)
     lines = content.splitlines()
     changes: list[str] = []
@@ -588,7 +768,59 @@ def plan_task_update(content: str, update: dict) -> tuple[str, dict]:
         changes.append("Notes")
 
     updated = "\n".join(lines).rstrip() + "\n"
-    return updated, {"updated": updated != content, "changes": changes}
+    return updated, changes
+
+
+def restrict_to_authority(
+    content: str,
+    update: dict,
+    planned: str,
+    changes: list[str],
+    authority: str = DEFAULT_AUTHORITY,
+) -> tuple[str, dict]:
+    """Narrow an already-planned update down to what `authority` permits.
+
+    Kept separate from plan_task_update so a caller can keep the plain
+    two-argument plan_task_update call and gate the result afterwards.
+    """
+    validate_authority(authority)
+    decision = assert_authority(changes, authority)
+    if decision.deferred:
+        # Re-plan from scratch without the deferred operations instead of
+        # editing the produced text: the file-editing helpers stay untouched.
+        permitted = {change_category(change) for change in decision.allowed}
+        planned, changes = _plan_unfiltered(content, _prune_update_for_authority(update, permitted))
+    report: dict = {"updated": planned != content, "changes": changes}
+    if decision.deferred:
+        report["deferred"] = decision.deferred
+    if authority == "observe":
+        # Nothing is written: the caller gets the untouched text plus the diff
+        # it would have produced.
+        report["authority"] = authority
+        report["would_write"] = planned != content
+        report["would_write_changes"] = changes
+        report["diff"] = would_write_diff("task", content, planned)
+        report["changes"] = []
+        report["updated"] = False
+        return content, report
+    if authority != DEFAULT_AUTHORITY:
+        report["authority"] = authority
+    return planned, report
+
+
+def plan_task_update(
+    content: str,
+    update: dict,
+    authority: str = DEFAULT_AUTHORITY,
+) -> tuple[str, dict]:
+    """Plan one validated update, writing only what `authority` permits.
+
+    The default ('autonomous') plans exactly what this function always planned,
+    so existing two-argument callers are unaffected.
+    """
+    validate_authority(authority)
+    planned, changes = _plan_unfiltered(content, update)
+    return restrict_to_authority(content, update, planned, changes, authority)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -597,9 +829,13 @@ def atomic_write_text(path: Path, text: str) -> None:
     temp.replace(path)
 
 
-def apply_structured_task_update(task_file: Path, update: dict) -> dict:
+def apply_structured_task_update(
+    task_file: Path,
+    update: dict,
+    authority: str = DEFAULT_AUTHORITY,
+) -> dict:
     original = task_file.read_text(encoding="utf-8")
-    updated, report = plan_task_update(original, update)
+    updated, report = plan_task_update(original, update, authority)
     if report["updated"]:
         atomic_write_text(task_file, updated)
     return {"task": task_file.name, **report}
@@ -616,6 +852,16 @@ def main() -> None:
     parser.add_argument("--tag", choices=sorted(VALID_TIMELINE_TAGS))
     parser.add_argument("--ask-my-action")
     parser.add_argument("--ask-waiting")
+    parser.add_argument(
+        "--authority",
+        choices=list(AUTHORITY_LEVELS),
+        default=DEFAULT_AUTHORITY,
+        help=(
+            "Write authority: observe prints the would-write diff without touching "
+            "the file; needs_review writes only Timeline/Asks/Tags/Due/EPD and defers "
+            "the rest; autonomous (default) writes everything."
+        ),
+    )
     args = parser.parse_args()
 
     if bool(args.timeline) != bool(args.tag):
@@ -645,10 +891,16 @@ def main() -> None:
     }
     try:
         task_file = find_task_file(args.task)
-        result = apply_structured_task_update(task_file, update)
+        result = apply_structured_task_update(task_file, update, args.authority)
     except (OSError, TaskUpdateError, FileNotFoundError) as exc:
         print(f"Error updating task: {exc}", file=sys.stderr)
         raise SystemExit(1)
+    if result.get("diff"):
+        # observe mode: the unified diff is the deliverable, so keep the JSON
+        # payload machine-readable and print the diff underneath it.
+        print(json.dumps(result, ensure_ascii=False))
+        print(result["diff"], end="")
+        return
     print(json.dumps(result, ensure_ascii=False))
 
 

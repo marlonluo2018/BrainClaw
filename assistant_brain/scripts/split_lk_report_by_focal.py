@@ -26,7 +26,6 @@ import os
 import sys
 import re
 import csv
-import glob
 import zipfile
 import argparse
 from datetime import datetime
@@ -407,7 +406,7 @@ def process_reports(source_dir, output_dir=None, t2g_path=None):
             print(f"  [{config['output_sheet_name']}] [{sub_team}] +{len(rows)} rows")
 
     # Write output files
-    print(f"\n--- Writing output files ---")
+    print("\n--- Writing output files ---")
     generated_files = []
     for sub_team, sheets in sorted(all_data.items()):
         out_filename = f"{month_label} - {sub_team}.xlsx"

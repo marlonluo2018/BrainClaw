@@ -2,7 +2,7 @@
 
 > Thresholds and display preferences for view commands (`status`, `owed`, `waiting`, `before`). Read this file before computing a view; thresholds live only here.
 >
-> **Implementation:** Scripts consume these values via `assistant_brain/scripts/shared_config.py`. If thresholds change here, update `shared_config.py` to match.
+> **Implementation:** Scripts parse this file at import time (`assistant_brain/scripts/shared_config.py`). **Edit the tables below; do not edit `shared_config.py`** — it only supplies fallbacks for a table that cannot be read.
 
 **Last Updated:** 2026-05-16
 
@@ -51,16 +51,21 @@ If a section has no content, omit it (don't print "(none)").
 
 ## Pending Series — Grep Patterns
 
-> **Implementation:** All three `pending` commands use Grep, not full-file reads. `My Actions` items are unchecked checkboxes (`^- \[ \] .*🎯`); `Waiting on Others` items use `^- \d{4}-\d{2}-\d{2} ⏳`. Grep extracts these directly across all `tasks/T*.md`.
+> **Implementation:** The `pending` commands parse `tasks/T*.md` through **one** grammar, `shared_config.parse_ask_line()`. The patterns below describe that grammar; they are what the parser accepts, not a separate Grep the model runs by hand.
 
 `pending:out` (alias: `owed` / `待我处理`):
 
-- Grep pattern across `tasks/T*.md`: `^- \[ \] .*🎯`
+- Line shape: `- [ ] {Due: <date>} 🎯 [to <person>: ]<what>`
+- Regex: `^- \[.\]\s*\{Due:\s*([^}]+?)\s*\}\s*🎯\s*(?:to (.+?): )?(.+)$`
+- `<date>` is `Wkd Mon DD, YYYY` or ISO `YYYY-MM-DD`; `TBD` is allowed.
+- The recipient is optional: an internal self-action has no `to <person>:`.
+- A line is open unless it is checked `[x]` or carries a closure marker (`~~`, `**resolved`, `**withdrawn`, `**cancelled`, `**dropped`, `no longer needed`).
 - Sort: priority → overdue severity (most overdue first)
 
 `pending:in` (alias: `waiting` / `等待`):
 
-- Grep pattern across `tasks/T*.md`: `^- \d{4}-\d{2}-\d{2} ⏳`
+- Line shape: `- {Due: <date>} ⏳ <person>: <what>`
+- Regex: `^-\s*\{Due:\s*([^}]+?)\s*\}\s*⏳\s*(?:(.+?): )?(.+)$`
 - Sort: priority → wait duration (longest first)
 
 `pending` (unified):
@@ -87,7 +92,7 @@ If a section has no content, omit it (don't print "(none)").
 
 ## Notes for AI
 
-- **Startup is minimal.** Only overdue tasks (`**Due:**` < today) are listed by ID at startup. No global dashboard, no per-task status lines.
+- **Startup is minimal.** The default startup output is a "需要你" block, one line of counts, five recent events, and one line per task with ask counts. Full per-ask detail is behind `dashboard.py --full`, and behind the `status T###` / `pending` views. A healthy state renders no 需要你 block at all.
 - **All operations are read-time and focus-driven.** `status T###` reads one task file. `owed` / `waiting` use a single Grep across `tasks/T*.md`. `before {person}` greps for the person's name then reads only the matching subset.
 - **Never store view results.** Always recompute from task files + grep + this config.
 - **Empty sections collapse.** Don't print headings for sections with zero items.

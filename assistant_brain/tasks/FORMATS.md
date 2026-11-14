@@ -45,6 +45,8 @@ Flow: `📋 → ⏳ → (🔴 optional) → ✅ → history/`
 || P2 | Medium |
 || P3 | Low |
 
+**No emoji urgency markers:** never use emoji icons (❗🔥⚠️ etc.) to signal urgency in task files — urgency derives from date calculations (Due date, ask age, staleness thresholds), never from iconography.
+
 ---
 
 ---

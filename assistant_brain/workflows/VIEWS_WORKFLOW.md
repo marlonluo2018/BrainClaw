@@ -1,6 +1,6 @@
 # Views Workflow
 
-> On-demand views not covered by `dashboard.py`. Script handles: `pending`, `pending-out`, `pending-in`, `taskboard`.
+> On-demand views not covered by `dashboard.py`. Script handles: `pending` (both directions; `pending T154` for one task), `taskboard`.
 
 ---
 
@@ -9,7 +9,7 @@
 | User intent | Operation |
 |-------------|-----------|
 | `T###` or "T### status/怎么样/啥情况" or topic/course query | `status T###` (read the task file first) |
-| "pending/待办/owed/waiting" | Run `py -3 assistant_brain/scripts/dashboard.py` with appropriate arg |
+| "pending/待办/owed/waiting" | `py -3 assistant_brain/scripts/dashboard.py pending` (both directions, by task); add a task id to narrow |
 | "before {person}" / "见X之前" / "和X开会前" | `before {person}` |
 | "processes" / "流程" / "查看所有流程" | Run `py -3 assistant_brain/scripts/dashboard.py processes` |
 

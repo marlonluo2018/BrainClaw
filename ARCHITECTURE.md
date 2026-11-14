@@ -212,16 +212,39 @@ exactly one email-classifier
         | may link one email to multiple tasks when the content supports it
         | writes latest-plan.json against email_sync_plan.schema.json
         v
-email_sync_apply.py
+email_sync_apply.py (first pass)
         | executes Draft 2020-12 JSON Schema validation
         | rejects stale/mismatched snapshots and invalid cross-record relationships
         | requires a five-part matching_review audit on every task update
+        | rejects any single ask longer than 300 characters (one ask is one commitment)
         | atomically applies timeline, asks, fields, tags, contacts, RACI, notes, and ignore changes
-        | writes latest-applied.json
+        | records, per touched task, the pre-sync asks_before image and the timeline lines it added
+        | writes latest-applied.json + latest-mail-notes.json (classifier's semantic one-liners)
         v
-email_sync_summary.py renders the deterministic summary skeleton from latest-applied.json;
-classifier fills semantic placeholders (email one-liners, suggestions, priority actions)
+exactly one ask-reconciler
+        | scope: only the tasks the first pass touched
+        | reads each of those tasks' COMPLETE Asks section, not its timeline tail
+        | three questions per email: answered something I wait on (close), answered something I owe
+        | (close), created a new obligation (add — one task only, so owed/waiting never double-count)
+        | writes latest-ask-plan.json (timeline null, asks only)
+        v
+email_sync_apply.py --asks-only (second pass)
+        | same schema validation, plus: timeline must be null, only Asks may change,
+        | ignore/unresolved forbidden — so it cannot re-write what the first pass wrote
+        | writes latest-ask-applied.json (never overwrites the first report)
+        v
+email_sync_summary.py
+        | rendered ONCE, after both passes, as a pure function of (applied state, notes sidecar)
+        | diffs asks_before against the task files on disk — the display is the disk, not a plan
+        | renders the 🔁 Asks verdict, ➕ new-ask markers and the ✖ 已关闭 block
 ```
+
+Two passes, one writer at a time, because matching and ask upkeep are different
+questions. Asking the classifier whether the ask list it just left behind is
+correct is asking it to re-approve its own judgment; the observed failure is an
+email that answers an outstanding question being filed as "already covered"
+while the ask list keeps claiming the question is open. The reconciler never
+sees a plan it has to defend — only the Asks section and the mail.
 
 `latest-candidates.json` is the classifier's authoritative input. `latest.md` is only a human-readable diagnostic rendering. There is no fallback or reprocessing mode: a failed fetch stops the sync, and `email_sync_apply.py` rejects any plan that leaves a `review` email without an outcome.
 
