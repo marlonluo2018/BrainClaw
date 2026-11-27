@@ -51,8 +51,8 @@ outbox/
 # Memory directory - keep files locally but don't sync to GitHub
 assistant_brain/memory/
 
-# Personal performance data - local only
-assistant_brain/attachments/lk_perf_dump.txt
+# Attachments are personal data - local only, never in the public repo
+assistant_brain/attachments/
 
 # Process content remains local/private; the machine-readable schema is versioned
 assistant_brain/process/*
