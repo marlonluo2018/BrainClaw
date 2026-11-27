@@ -28,11 +28,32 @@ The review's findings are **advisory**: they ride along with the presented draft
 | Unconfirmed info (numbers/dates/promises without a source in the task file or thread) | 🔴 high | 🔴 high | 🔴 high |
 | Internal links (w3.ibm.com, lksprod.dst.ibm.com, ibm.box.com, ibm.sharepoint.com, wolf.yourlearning.ibm.com) | may keep | 🟡 low | 🔴 high |
 | Vendor company / contact names when a business requester is on the thread | 🟡 low (clear it explicitly) | 🔴 high (use company/role) | 🔴 high |
+| 中文称谓 — not in `contacts.md`, contradicting Bluepage `name.native`, or not verifiable (no native name on file) | 🔴 high (use pinyin) | 🔴 high (use pinyin) | 🔴 high (use pinyin) |
+
 
 > **Vendor names are scanner-detected since 2026-11-03.** `screen_outgoing_body.py` emits `vendor-name` (🔴 high) for every vendor company name and vendor contact person found in `contacts.md`. The scanner cannot see who is on the thread, so it flags them all — the review must then either clear each one on the 🟡 line with the reason ("L&K-internal only audience, no business requester") or fix the body. Never leave a `vendor-name` finding unaddressed: a business requester reading "培训机构（世达 / Coco）" learns the vendor's identity and contact from an L&K email, which is exactly the leak this row exists to prevent. Write the generic role instead ("培训机构", "the vendor", "the training provider").
 | Subject-line EPD numbers / Class IDs | 🟡 low | 🔴 high | 🔴 high |
 | Hand-written signature block (Mobile:/E-Mail:/Slack: lines in the body — Outlook appends the sender's signature on send, so it will appear twice) | 🔴 high (remove the block) | 🔴 high | 🔴 high |
 | Contextual & business ambiguity (受众范围、流程定性、严重度放大、责任人指代不清、承诺力度、时限前置条件等歧义) — see Ambiguity Gate below | 🟡 low | 🔴 high (must rewrite with exact scope, neutral scale, and unambiguous phrasing) | 🔴 high |
+
+### 中文名核对 — 不在 contacts.md 或核不准的，一律用拼音（硬规则，Marlon 2026-11-23）
+
+**一条规则，没有例外：邮件里用拼音，除非这个名字已被确认。** 邮件里出现中文称谓（名字、肖老师/王工/老张 一类称呼、昵称）时，按下面三步核，任何一种不通过都**改用拼音**。
+
+1. **抓全部称谓。** 先把邮件里所有中文称谓抓出来再逐个核 —— 不能先筛"像不像人名"，否则 肖老师、王工、老张 这类称呼会漏掉。普通中文正文（"请确认流程与审批安排"、"已和"、"件事"）要排除。
+2. **查 contacts.md（登记）。** 不在 contacts.md → 🔴 `chinese-name-unregistered`，**改用拼音**。
+   - `contacts.md` 只收 Bluepage `name.native` 确认过的中文名；验不了就只记拼音。
+   - **一次性收件人不进 contacts.md**（文件头规则：不加一次性收件人、GAL 里能查到的人）。这类人（例如 T166 badge 学员）邮件里直接用拼音，不写中文名。contacts.md 的内容另有一套维护办法，不由邮件流程顺手写入。
+3. **查 Bluepage（对错）。** 已登记的人，用收件人 Bluepage `name.native` 比对：
+   - ✅ **一致** — 放行。
+   - 🔴 **不一致** — 名字写错了这个人，改用拼音或改正。
+   - 🔴 **Bluepage 未填 native 名** — 无法核对即视为未确认，**改用拼音**。`name.native` 是自助选填字段，实测 2026-11-23 只有 3/14 位中国同事填了。**"查不到"不等于"写错了"，但同样不放行。**
+
+**先认人，再比名字。** 判定必须先用 contacts.md 把称谓对应到具体是谁，再比这个人的 native 名；若反过来在所有收件人里找匹配，杨娇会匹配到别人的条目，把对的人报成错的人（2026-11-23 实际发生过）。
+
+**结果要原样写进 review。** 工具会打印 `中文称谓核对 (contacts.md → Bluepage name.native):` 区块，review 原样粘贴。跑过工具但没显示这一行的 review 视为无效 —— 用户只能批准他看到的东西。
+
+**这一行不分受众。** 与 vendor 名不同，中文名写错就是认错了人，谁读都一样。
 
 ### The two deliberation classes
 
@@ -110,7 +131,14 @@ The review is only valid in this locked structure — it is the audit trail that
 - 🟡 <category> — "<short quote>" → <note>
 (or "None")
 
-**Checked clean:** <list the screening-table rows worked with no finding, e.g. "EPD/Class/PO numbers; task IDs; AI-attribution; task-handling deliberation; approval-route; unconfirmed numbers; internal links; vendor names; subject identifiers; ambiguity-stress-tests">
+**中文称谓核对 (contacts.md → Bluepage name.native):** (mandatory — paste the tool output verbatim)
+- ✅ `<中文称谓>` → 已登记，Bluepage 确认：<addr (native name)>
+- 🔴 `<中文称谓>` → **不在 contacts.md** — 改用拼音
+- 🔴 `<中文称谓>` → Bluepage 不符（在场人员：…）— 名字写错，改用拼音或改正
+- 🔴 `<中文称谓>` → 已登记，但 Bluepage 未填 native 名，无法核对 — 改用拼音
+(or "无中文称谓 — 不适用（规则：不在 contacts.md 或无法核对的一律用拼音）")
+
+**Checked clean:** <list the screening-table rows worked with no finding, e.g. "EPD/Class/PO numbers; task IDs; AI-attribution; task-handling deliberation; approval-route; unconfirmed numbers; internal links; vendor names; unverified Chinese names; subject identifiers; ambiguity-stress-tests">
 ```
 
 Rules for the output:
@@ -120,3 +148,4 @@ Rules for the output:
 - If the scanner flags something your semantic pass clears (e.g. an internal link to an L&K-internal recipient), still list it as 🟡 with "scanner flag, cleared for this audience" so nothing is silently dropped.
 - Never soften a high finding because the content was intentional in the drafting conversation — the user decides at approval time, not during drafting.
 - The "Checked clean" line is mandatory: it proves the rows without findings were examined, and it tells the user exactly which leakage shapes were covered on this round.
+- **The 中文称谓 / contacts 核对 line is mandatory and is copied from the tool, not written from memory.** Before presenting, run `screen_outgoing_body.py` and paste its `cjk_review_block` output verbatim — the whole point (Marlon 2026-11-23) is that every Chinese form of address in the mail is checked against `contacts.md` **and that check is visible in the review the user approves**, not hidden in a scanner line. If the block says "无中文称谓 — 不适用", say that line; do not omit the line. Any 🔴 row here is a hard block: respell in pinyin, or verify the name on Bluepage and add it to contacts.md first.

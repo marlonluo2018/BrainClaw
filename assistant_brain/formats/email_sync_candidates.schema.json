@@ -91,8 +91,9 @@
     "evidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["entry_id_tasks", "conversation_tasks", "archived_entry_tasks", "archived_conversation_tasks", "identifier_hits", "contact_hits", "lexical_hits"],
+      "required": ["anchors", "entry_id_tasks", "conversation_tasks", "archived_entry_tasks", "archived_conversation_tasks", "identifier_hits", "contact_hits", "lexical_hits"],
       "properties": {
+        "anchors": {"$ref": "#/$defs/string_array"},
         "entry_id_tasks": {"$ref": "#/$defs/string_array"},
         "conversation_tasks": {"$ref": "#/$defs/string_array"},
         "archived_entry_tasks": {"$ref": "#/$defs/string_array"},

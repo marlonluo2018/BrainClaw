@@ -75,10 +75,10 @@ def _email_lines(entry_ids: set[str], candidates: dict[str, dict[str, Any]]) -> 
         email = candidates[number]
         if email["entry_id"] not in entry_ids:
             continue
-        arrow = "←" if email["direction"] == "out" else "→"
-        target = email.get("sender", "") if arrow == "→" else _first_recipient(email)
+        direction_word = "to" if email["direction"] == "out" else "from"
+        target = _first_recipient(email) if direction_word == "to" else email.get("sender", "")
         when = email["received_time"][:16].replace("T", " ")
-        lines.append(f"{arrow} #{number} — {when} — {target}: {{{{summary #{number}}}}}")
+        lines.append(f"#{number} — {when} — {direction_word} {target}: {{{{summary #{number}}}}}")
     return lines
 
 
@@ -457,11 +457,11 @@ def build_summary(
         for item in unresolved:
             number = number_by_entry.get(item["entry_id"], "?")
             email = by_entry.get(item["entry_id"], {})
-            arrow = "←" if email.get("direction") == "out" else "→"
+            direction_word = "to" if email.get("direction") == "out" else "from"
             when = str(email.get("received_time") or "")[:16].replace("T", " ")
             sender = email.get("sender", "")
             out.append("")
-            out.append(f"- {arrow} #{number} — {when} — {sender}: {{{{suggestion #{number}}}}}")
+            out.append(f"- #{number} — {when} — {direction_word} {sender}: {{{{suggestion #{number}}}}}")
             out.append(f"  - 🎯/⏳ Suggested: {{{{suggestion #{number}}}}}")
             out.append(f"  - 💡 Create task? {{{{create-task #{number}}}}}")
     else:
@@ -782,12 +782,14 @@ def build_concise_summary(
         """One line per email, led by when + which email. The summary is read,
         then used as a key into the mailbox, so the timestamp and #N come first.
 
-        Sent mail is shown as "← to {recipient}" rather than by its sender,
+        Sent mail is shown as "to {recipient}" rather than by its sender,
         which is always the user — the recipient is the informative part.
+        Received mail is shown as "from {sender}": an arrow alone reads as
+        "sent to", which is the opposite of what a received mail means.
         """
         direction = email.get("direction")
         if direction == "calendar":
-            arrow, who = "🗓", email.get("sender", "")
+            label, who = "🗓", email.get("sender", "")
         elif direction == "out":
             to_names = [r.get("name", "") for r in (email.get("to_recipients") or []) if r.get("name")]
             cc_names = [r.get("name", "") for r in (email.get("cc_recipients") or []) if r.get("name")]
@@ -805,13 +807,13 @@ def build_concise_summary(
                 who = "BCC"
                 if cc_names:
                     who += " (cc " + ", ".join(cc_names[:2]) + ")"
-            arrow = "← to"
+            label = "to"
         else:
-            who, arrow = email.get("sender", ""), "→"
+            who, label = email.get("sender", ""), "from"
         when = str(email.get("received_time") or "")[:16].replace("T", " ")
         if len(when) == 16:
             when = when[5:]  # MM-DD HH:MM — the year belongs in the header
-        return f"- `{when}` **#{number}** {arrow} {who} — {{{{mail #{number}}}}}"
+        return f"- `{when}` **#{number}** {label} {who} — {{{{mail #{number}}}}}"
 
     ordered = sorted(task_blocks.items(), key=lambda kv: (kv[1]["urgency"], kv[0]))
     for task_id, block in ordered:
@@ -931,7 +933,7 @@ def build_concise_summary(
             subject = (email.get("subject") or "").strip()
             if len(subject) > 70:
                 subject = subject[:67].rstrip() + "…"
-            out.append(f"- → #{number} — {sender} · {subject} — {{{{create-task #{number}}}}}")
+            out.append(f"- 📥 #{number} — from {sender} · {subject} — {{{{create-task #{number}}}}}")
         out.append("")
 
     # ---- volume collapsed to counts ---------------------------------------
@@ -978,6 +980,16 @@ def _apply_notes(text: str, notes: dict[str, Any]) -> str:
         text = re.sub(
             r"\{\{process observations[^}]*\}\}",
             "\n".join(f"- {line}" for line in observations),
+            text,
+        )
+    else:
+        # No observations is the common case, and leaving the instruction text in
+        # the document made the full tier look unfinished — the verify gate caught
+        # it as a surviving placeholder on 2026-11-18. The section is omitted
+        # entirely, per EMAIL_SYNC_FORMAT.md ("only if new findings").
+        text = re.sub(
+            r"---\n\n### 📝 Process Observations\n\n\{\{process observations[^}]*\}\}\n\n?",
+            "",
             text,
         )
     return text

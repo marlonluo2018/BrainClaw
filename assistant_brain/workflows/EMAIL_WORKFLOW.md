@@ -21,22 +21,47 @@ Don't run a full email sync just to check one person or thread — a targeted `f
 
 ## Send Flow (reply / forward / redirect / compose / batch forward / send-draft)
 
-Every outgoing email goes through the same five steps, in order. The point is that recipients, subject, and thread state come from the actual message, not from memory or a summary.
+Every outgoing email goes through the same steps, in order, starting with **what the user actually asked for** — a request can mean "show me what arrived", "draft a reply", or "chase them", and picking the wrong one wastes the turn. From step 1 on, the point is that recipients, subject, and thread state come from the actual message, not from memory or a summary.
+
+### 0. Work out what the user actually wants before touching anything
+
+A request like "Sadique replied" or "follow up with Janice" carries an intent, and the same words can mean several things: *show me what just arrived*, *draft a reply*, *check the earlier thread*, or *chase them*. Starting on the wrong one costs a round trip and reads as not listening.
+
+**Read the intent out of the words before acting.** "X emailed me" says new mail has arrived → open the newest one. "Reply to X" says a draft is wanted → read, then draft. "Follow up with X" says I owe a chase → check what is outstanding first.
+
+**When the intent is genuinely ambiguous, ask one short question and stop** — "Read his latest, or draft a reply?" — rather than picking the most literal reading and proceeding. One question is cheaper than a wrong direction.
+
+**This step outranks step 1.** If the user's words indicate something has *just* arrived, reading that new message comes before any task-file lookup; the task file is the cross-reference, never a substitute for the message the user is pointing at.
 
 ### 1. Identify the source
 
-- If the email relates to a task, read the full task file first and take the target EntryID from its timeline.
-- If the target thread isn't clear from context (several threads with the same person/topic), check Inbox and Sent Items and prefer the latest active sub-thread; if still ambiguous, ask the user which thread to use or whether to compose new.
+**New mail the user just mentioned → start there.** Search the mailbox for that sender, newest first (`find --from "<name>" --days N`), and open the top hit. Do not go to the task file first in this case: the task file cannot contain a message that has not been recorded yet, and going there delays the one thing the user asked about.
+
+**Otherwise (drafting, chasing, reconstructing context) → task file first.** The task timeline already holds the EntryIDs of the emails behind it and the decisions, numbers and recipients they carry; searching the mailbox first re-derives facts already written down and risks quoting a message the task file has since recorded as superseded.
+
+- Find the task, then take the target EntryID from its timeline (`<!-- email:ENTRYID -->`) — no search needed.
+- If the task file names the change but not the message (e.g. "informed Janice on 19 Nov"), use that date and recipient to narrow, then confirm with `get-email`.
+- Only when no task covers the correspondence: search Inbox/Sent Items, preferring the latest active sub-thread; if still ambiguous, ask the user which thread to use or whether to compose new.
+
+**The reply source is the newest message in the conversation — not your own last sent copy.** The quoted history under a reply is whatever the source item held: replying from your own Sent copy quotes the thread up to *your* message, so anything the counterpart sent afterwards is absent, and they open a reply that appears to ignore their last mail. Before choosing a source, check whether the thread has moved on (`find-thread <EntryID>` when the thread has both directions, or the task file's latest timeline entry). `reply` and `redirect` enforce this deterministically — both exit 2 with the newer message's time, sender and EntryID when a newer inbound message exists; reply to that one instead of reaching for `--allow-stale-source`.
+
+**Ask which thread when the task holds more than one.** `py -3 assistant_brain/scripts/reply_source.py T###` lists every thread the task file recorded (newest first, with each side's latest message and the suggested source); run it before drafting on a task with a long correspondence. **One thread → proceed without asking.** **Two or more plausible threads → ask the user which one, in one short question** ("回 Tao Han 那条 PR 线程，还是 Jia Du 那条培训大纲线程？") — then draft. The script reads only what the task recorded: entries written without a `<!-- conversation:... -->` marker cannot be grouped, so its list can be incomplete, and it never overrides the live check inside `reply`.
+
+**Name the source in the draft presentation.** The Action Type line carries one clause saying which message is being answered and that it is the thread's newest — `Reply — same thread, source: his 12:52 mail (newest in thread)`. The user approves a send path, not only a body; a source they cannot see is the one thing they cannot catch.
 
 ### 2. Read it
 
 Read the source message or full thread with `get-email` in the current turn and note its actual To, CC, subject, and body. Never state an inherited subject or recipient list you haven't just read.
 
+**Then reconcile the email against the task file before drafting.** Where they disagree, the message is the record of what was actually said and the task file is the record of what it meant; a mismatch (a recipient the task file does not list, a number that has moved, a thread the file calls closed) is something to resolve in this turn, not to average out in the draft.
+
 ### 3. Draft, iterate, and self-review (root agent end to end)
+
+**中文名核对 (hard rule, 2026-11-23).** 一条规则、无例外：**邮件里用拼音，除非名字已被确认。** 出现中文称谓时先全部抓出来（含 肖老师/王工/老张 这类称呼），再 ① 查 `contacts.md` —— 不在就用拼音；② 对已登记的人用收件人 Bluepage `name.native` 比对 —— 不一致、或 Bluepage 没填 native 名（覆盖率仅约 21%）无法核对的，同样改用拼音。一次性收件人（如 badge 学员）**不进** contacts.md，邮件里直接用拼音；contacts.md 另有一套维护办法，不由邮件流程顺手写入。`screen_outgoing_body.py --to <收件人>` 输出的 `中文称谓核对` 区块须原样粘进 review（规则见 `EMAIL_REVIEW_RULEBOOK.md` → 中文名核对）。
 
 **The root agent drafts, iterates, and reviews — no subagent in the loop.** Read the task file and `contacts.md`, apply tone rules, write the body to `outbox/T###-<topic>-YYYYMMDD.html` (taskless compose: `outbox/compose-<topic>-YYYYMMDD.html`). Iteration feedback ("shorter", "add link", "drop the EPD number") is applied by editing the file directly and re-presenting — seconds, not a subagent round-trip.
 
-**Self-review is mandatory and format-locked, not vibes.** Before every presentation, review the draft against `assistant_brain/formats/EMAIL_REVIEW_RULEBOOK.md` — that file is the **review rulebook** (screening table, the two deliberation classes, approval-route row, severity meanings), written to be applied by whoever holds it. **Reading the rulebook is part of conducting the review, every time:** if its full text is not already in context from this session, Read it first, then review — a review performed without the rulebook in context is invalid, no matter how well the reviewer remembers it. Working the rulebook removes the drafter's blind spot: the checks are explicit, ordered, and the same every time. The review is only valid if produced in the rulebook's output format — audience classification line, scanner line, 🔴 high findings with exact quotes, 🟡 low findings, checked-clean line. A review that summarizes ("looks clean") instead of working the table is not a review. Then run `py -3 assistant_brain/scripts/screen_outgoing_body.py <file> --subject "..."` as an independent pattern check — fold its findings into the review; anything it flags that your semantic pass cleared still appears as 🟡 "scanner flag, cleared for this audience".
+**Self-review is mandatory and format-locked, not vibes.** Before every presentation, review the draft against `assistant_brain/formats/EMAIL_REVIEW_RULEBOOK.md` — that file is the **review rulebook** (screening table, the two deliberation classes, approval-route row, severity meanings), written to be applied by whoever holds it. **Reading the rulebook is part of conducting the review, every time:** if its full text is not already in context from this session, Read it first, then review — a review performed without the rulebook in context is invalid, no matter how well the reviewer remembers it. Working the rulebook removes the drafter's blind spot: the checks are explicit, ordered, and the same every time. The review is only valid if produced in the rulebook's output format — audience classification line, scanner line, 🔴 high findings with exact quotes, 🟡 low findings, checked-clean line. A review that summarizes ("looks clean") instead of working the table is not a review. Then run `py -3 assistant_brain/scripts/screen_outgoing_body.py <file> --subject "..."` as an independent pattern check (带 `--to <收件人>`；其 `chinese-name-unregistered` 与 `unverified-chinese-name` 为 hard high，`unverified-chinese-name-unconfirmed` 为待确认；都不可清除，修法是改拼音或先登记 contacts.md；`中文称谓核对` 区块原样粘进 review，缺此行 review 无效) — fold its findings into the review; anything it flags that your semantic pass cleared still appears as 🟡 "scanner flag, cleared for this audience".
 
 **The review's known limit:** pattern checks and the rulebook cover known leakage shapes (identifiers, links, deliberation phrasings, approval routes, unconfirmed numbers). Reworded or novel phrasings can slip past both — the mitigations are that you (root agent) wrote the draft and read it again line by line against the table, and the user reads the body in full before approving. If a draft touches a genuinely new situation (recipient type or information category not covered by the table) and the call is uncertain, ask the user — do not guess and do not spawn a subagent.
 
@@ -48,7 +73,21 @@ Read the source message or full thread with `get-email` in the current turn and 
 
 **🔴 High findings must be highlighted, not buried.** High findings go at the **top** of the review block with the exact quoted text and the suggested fix — and the user's approval must explicitly acknowledge them ("approve and send, keep X") before sending. Presenting a high finding below the body, or sending after silent high findings, is a breach.
 
-Command choice follows the user's words, not an inferred audience analysis:
+### 3a. Decide the thread and the command BEFORE writing a word
+
+Two decisions come before the body, not after it. Making them mid-draft is how a reply ends up in the wrong thread, or a correct body goes out with the wrong recipient list and has to be re-sent.
+
+**Decision 1 — same thread or new?**
+
+| Question | Same thread | New message |
+|---|---|---|
+| Is this the **same subject and same records** as the earlier mail? | yes → reply/redirect | |
+| Is it a **different change** that merely belongs to the same portfolio? | | yes → compose |
+| Will the reader need the earlier mail's context to act? | yes → keep the thread | |
+
+Both are legitimate, and the user decides when it is not obvious — **ask before drafting**, not after, because the answer changes the subject line and the recipient set. Never assume "it's all the same topic, so the old thread will do": a thread whose subject names three plan rows becomes actively misleading when the body talks about three different rows.
+
+**Decision 2 — which command?** Read `assistant_brain/skills/outlook_com_skill/SKILL.md` (Sending Strategy and the per-command sections) before choosing. The command table below is a summary, and the skill is the authority on what each command can and cannot do — notably that `reply` can only **add** recipients, so any request to **drop** someone from an inherited To/CC requires `redirect`, not `reply`.
 
 | The user says | Command |
 |-----------|---------|
@@ -57,9 +96,11 @@ Command choice follows the user's words, not an inferred audience analysis:
 | "回复给 X" (only X — inherited recipients must be dropped, keep the thread) | `redirect --to X` |
 | "回复时加上/抄送 X" (add someone on top of everyone) | `reply --to X` / `reply --cc X` |
 | "转发给 X" (new audience that needs the thread as context) | `forward` (add `--no-attachments` for heavy/irrelevant attachments) |
-| New topic, no thread context needed | `compose` (with `Re:` subject if continuing a topic) |
+| New topic, or a separate change, no thread context needed | `compose` (with `Re:` subject if continuing a topic) |
 
 **Default wide, narrow on explicit words only.** An unqualified "回复" always replies to all To + CC — never silently downgrade to `--only` or drop recipients based on the reply's content or your judgment of who "needs" it. Narrowing the audience happens only when the user's words name the narrower audience. If the user names a command, check it can do what they asked; if not, explain and ask before substituting.
+
+**State both decisions in the presentation.** The Action Type line already names the command; add one clause saying whether the thread is being kept and why (`Reply — same thread`, `Redirect — drops the original CC`, `Compose — new subject, the change is separate from the thread named in the subject`). The user approves a send path, not just a body.
 
 **Present the draft in the two-stage flow.** Stage 1 — every draft (first or iterated) is presented as: Action Type, To/CC, Subject, the complete body (every paragraph shown in full — the user reviews by reading what is presented, so anything truncated or summarized is effectively unseen), ending with exactly two options:
 
@@ -117,7 +158,15 @@ The send gate: the user chose "approve and send" on a draft that was presented t
 
 **Body transport:** the root agent wrote the HTML body to the `outbox/` file; pass it with `--body-file`. Never put body text in a shell command string: Bash/PowerShell expand `$60` into `0`. The CLI deletes the file after a successful send and keeps it on failure.
 
-**After sending:** send commands print the Sent Items EntryID. If the email is task-related, add an `[email-out]` timeline entry with that EntryID (see Record Email in Task).
+**After sending — verify, then record.** A printed EntryID is a claim, not proof. Three steps, in this order:
+
+1. **Read it back:** `get-email <entry_id>`. Confirm it opens and that the To/CC list is what you intended. A send that reported success has landed with the wrong recipients before.
+2. **Check for a missing EntryID:** the printer (`_print_sent_entry_id`) retries for ~30 s and then prints `Warning: sent EntryID lookup did not find a new matching Sent Items entry.` while still exiting 0 — so a send can succeed with no ID and no visible failure. If the warning appears, find the message with `find-recent --folder "Sent Items"` before recording anything.
+3. **Record it:** add the `[email-out]` timeline entry with that EntryID (see Record Email in Task).
+
+**If the same subject was sent twice, the read-back is the only way to tell the messages apart.** Two sends minutes apart produce two Sent Items rows with the same subject; the EntryID from step 1 is what makes the timeline point at the right one (seen 2026-11-18: two replies to the same thread 2 minutes apart, one recalled).
+
+**An interrupted send may already have gone out — check before retrying.** If a send is cancelled or times out, the message can still be in Sent Items: the command dies after `Send()` returns but before it prints the EntryID, so no ID and no warning appear, and the draft's state marker may sit at whatever it was when the interruption hit. `find-recent --folder "Sent Items"` is the only evidence. Two identical sends minutes apart are visible to every recipient (measured 2026-11-18: a cancelled send landed at 11:25 and the retry at 11:27, both to the same person).
 
 ### Batch forward
 
@@ -218,14 +267,18 @@ py -3 assistant_brain/skills/outlook_com_skill/scripts/outlook_skill.py delete-a
 
 **Triggers:** "email sync", "sync emails", "check email", "check new email", "邮件同步", "同步邮件", "查看邮件", "查看新邮件"
 
-Deterministic scripts fetch, validate and apply; two classifier subagents make the semantic decisions — one decides what each email means for a task, one audits the ask lists those decisions left behind. The root agent runs step 1, spawns both subagents, and runs steps 5-7; steps 3 and the apply half of 4 happen inside those subagents.
+Deterministic scripts fetch, validate and apply; two classifier subagents make the semantic decisions — one decides what each email means for a task, one audits the ask lists those decisions left behind. The root agent runs step 1, spawns both subagents, and runs steps 5-8; steps 3 and the apply half of 4 happen inside those subagents.
+
+**The sync is delivered as one message.** Steps 1-6 run silently — the user hears nothing until the gate at step 6 exits 0 — and step 7 sends the summary once. A sync that produces a summary followed by corrections has failed, even if every correction was right.
 
 **Why two subagents.** The classifier works from each task's timeline tail: it decides which task an email belongs to and what to record. The ask reconciler works from each task's full Asks section and asks whether the new mail makes that list wrong. Those are different questions, and keeping them in one agent is how an email that answers an outstanding question gets filed as "already covered" while the ask list keeps claiming the question is open (2026-11-11). Do not merge them, and do not do the reconciliation yourself in the root — a "re-read the tasks" step in the root is the first thing to be skipped under pressure.
 
-1. **Fetch once.** Run `py -3 assistant_brain/scripts/run_email_sync.py [--days N]` exactly once with desktop/elevated execution directly, not the normal sandbox. Select that execution mode before starting the command; never launch it in the sandbox and retry after a timeout. Lookback defaults to the time since the last successful fetch (max 30 days). An empty result is valid — continue. If it fails, stop and report the error; don't retry or fall back to an old snapshot, because the classifier would then apply stale mail. Don't run it for targeted searches, replies, or the dashboard; a new explicit sync request later gets a new fetch.
+1. **Fetch once.** Run `py -3 assistant_brain/scripts/run_email_sync.py [--days N]` exactly once with desktop/elevated execution directly, not the normal sandbox. Select that execution mode before starting the command; never launch it in the sandbox and retry after a timeout. Lookback defaults to the time since the last successful fetch (max 30 days). An empty result is valid — continue. If it fails, stop and report the error; don't retry or fall back to an old snapshot, because the classifier would then apply stale mail. **Concurrent callers wait, they don't fail:** when another agent is already syncing, the script prints `Another email-sync fetch is running (…)` and blocks up to `--wait-timeout` (default 240 s) before proceeding, so give the call a timeout longer than that and never re-run it in parallel to "save time" — two live syncs would still serialize, and the second one's mail would be classified twice. Don't run it for targeted searches, replies, or the dashboard; a new explicit sync request later gets a new fetch.
 2. **Classify.** Spawn exactly one `email-classifier` subagent (SOP: `assistant_brain/agents/email-classifier.md`). It reads the snapshot, decides which task each email belongs to, writes `latest-plan.json`, runs `email_sync_apply.py` once, and writes `latest-mail-notes.json` — the per-mail one-liners and create-task decisions the summary will render. It returns `CLASSIFY_READY: updates=N ignored=N unresolved=N`. It never fetches mail, never edits task files directly, and never writes a summary.
 3. **Apply, first pass — done by the classifier at the end of step 2.** `email_sync_apply.py` validates the plan (schema, snapshot identity, every review email has an outcome, no history tasks, EntryIDs from the snapshot, one update per task+email, every ask ≤300 chars) and writes all changes atomically, including the `<!-- email:... -->` / `<!-- conversation:... -->` markers. It also records, per touched task, `asks_before` and the timeline lines it added — the summary's change display is diffed from those, never from the plan.
 4. **Reconcile asks.** Spawn exactly one `ask-reconciler` subagent (SOP: `assistant_brain/agents/ask-reconciler.md`) with the tasks the apply touched. For each of those tasks it reads the **complete Asks section** plus the bodies of that task's emails, and asks three questions: does the mail answer something I am waiting on (→ close), answer something I owed (→ close), or create a new obligation (→ add, one task only, ≤300 chars). It writes `latest-ask-plan.json` and applies it with `email_sync_apply.py --asks-only`, which writes `latest-ask-applied.json` rather than overwriting the classifier's report, and rejects any plan that touches timeline, fields, tags, contacts, RACI, notes, ignore or unresolved. It returns `ASKS_READY: audited=N changed=N added=N closed=N`. **Every task the plan touched must appear in its `evaluated_tasks`, including the ones with no change** — that list is what makes "checked and unchanged" distinguishable from "not checked".
+
+   **An obligation already on another task is not a new obligation.** Before writing an ask, the reconciler must be able to point at the sentence in the audited email that assigns it and at the person as the mail spells them. When the mail is attached to task A but the obligation belongs to task B, or to no active task, the correct outcome is **not mine** in its report — never an ask on A under a person A's thread never mentions. On 2026-11-21 an AIOps email naming only Sunit Kumar became "⏳ WEI WANG: Ask the Global/Inventory team whether there is a Service Provider (SPO) alternative…" on T166, a badge task with no AIOps scope; the summary presented it as a real wait on a person who was never in the thread.
 5. **Render, once.** The summary is rendered after both applies so the ask verdicts are in it; it is a pure function of (applied state, notes sidecar), so nothing is lost by rendering late.
 
    ```text
@@ -233,14 +286,25 @@ Deterministic scripts fetch, validate and apply; two classifier subagents make t
    py -3 assistant_brain/scripts/email_sync_summary.py --output-file assistant_brain/sync_results/latest-summary-full.md
    ```
 
-6. **Relay.** Read `latest-summary-concise.md` and pass it to the user as-is — that is the default output, because the full rendering is tens of KB and does not get read. Validate before relaying:
-   - it contains `## 📧 Email Sync`, and a `### 📥 Needs your decision` block whenever unresolved emails exist;
-   - `grep -c '{{' <file>` prints `0` — a leftover placeholder means the notes sidecar was missing an email;
-   - every task block's `📧 Changed` lines run oldest → newest and carry `MM-DD HH:MM` + `#N`;
-   - **every task block has a `🔁 Asks` verdict** (`+N −M` or `无变化`), and every `➕`/`✖` line in it appears in `latest-applied.json` → `task_changes` / the ask report. A block with no ask verdict means the reconciler skipped that task: send it back to the same agent, do not re-judge it yourself.
+6. **Verify — the relay gate.** Run the gate and require exit 0 **before** the user sees anything:
+
+   ```text
+   py -3 assistant_brain/scripts/email_sync_verify.py
+   ```
+
+   It checks, from disk: the applied reports exist and carry this snapshot's `snapshot_id`; every review email has exactly one outcome; every touched task is in the reconciler's `evaluated_tasks`; **no task holds two open asks for the same obligation**; both summaries exist and contain no surviving `{{placeholder}}`; a `📥 Needs your decision` block exists whenever anything is unresolved.
+
+   While it exits 1, the run is not finished — **do not relay any part of it**, not even "the sync is running". Fix the reported problem and re-run the gate; repeat until it exits 0. `note:` lines are informational (e.g. ignored/filtered mails that appear only in the full tier) and do not block.
+
+   **What the gate exists to stop (measured 2026-11-18).** The summary was relayed, then two correction messages followed: the reconciler had re-added an ask the classifier had already written, and the surviving wording named the wrong recipient. The user read three messages and reconciled them by hand. Every fact needed was already on disk — the check simply ran *after* talking instead of before. The gate makes "before" the only order.
+7. **Relay once, and only once.** Read `latest-summary-concise.md` and pass it to the user **as-is and in full** — that is the default output, because the full rendering is tens of KB and does not get read.
+
+   **The relay is one message, and it is final.** Do not narrate progress ("fetching…", "classifier is running", "applying now") to the user during the run, and do not follow the summary with corrections, addenda, or "one more thing" messages. If the gate passed, everything the user needs is in that one message. Anything that would have been a correction belongs in the gate's problem list *before* relaying — a post-relay correction is not a recovery, it is the failure this gate is meant to prevent.
+
+   The only text around the summary is a short account of what changed *outside* the rendered file when that is genuinely not in it (e.g. a hand edit), stated inside the same message.
 
    `latest-summary-full.md` stays on disk for lookups — offer it ("show me the full sync") rather than pasting it unprompted.
-7. **Report what changed, not just that something did.** The concise summary is the record: `➕` marks a new ask, `✖ 已关闭` lists the ones this sync closed, and each carries the `#N` of the email behind it when a plan attribute it. If the user asks "what did you change", answer from those lines.
+8. **Report what changed, not just that something did.** The concise summary is the record: `➕` marks a new ask, `✖ 已关闭` lists the ones this sync closed, and each carries the `#N` of the email behind it when a plan attribute it. If the user asks "what did you change", answer from those lines.
 
 **Stall recovery (known model failure mode).** A classifier subagent sometimes stops mid-run: the model (served via the LiteLLM proxy) emits a tool call as literal text (`call:...Bash{...}`) instead of a real tool invocation, the turn ends, and the "completed" notification carries narration instead of `CLASSIFY_READY` / `ASKS_READY`. Random, not payload-size-dependent. This signature applies to **any** subagent. When it happens, don't restart the run — check ground state first: `latest-applied.json` (did the classifier's apply succeed?), `latest-mail-notes.json` (are the one-liners written?), `latest-ask-applied.json` (did the reconciler's apply succeed?), and the rendered summary (does it validate?). Resume the **same** agent with a targeted "continue from `<pending step>`" message; if the applies and the summary all validate, skip the resume. For other subagents the same rules hold: read the transcript/output before restarting (an embedded `call:` in the final message means the turn died mid-action), check the artifacts on disk, and resume the same agent rather than restarting. Prevention: prefer Write-tool script files over giant `py -3 -c` one-liners, and make large outputs file-based with a short pointer message.
 
@@ -274,7 +338,7 @@ Write these without asking first, then tell the user exactly what was written (e
 
 ## Embedded Images
 
-When an email shows `🖼 Embedded images (N)`, it may hide key content if the subject mentions approval/confirm/quote/invoice/contract (批准/确认/报价) or charts/data, the sender is an approver, or filenames look like scans/screenshots. Then add `💡 Embedded images may contain key info — shall I check?`; on yes, `get-email` saves the images and you can read them. Ignore signatures, logos, and small `image001.png`-style banners.
+When an email shows `🖼 Embedded images (N)`, it may hide key content if the subject mentions approval/confirm/quote/invoice/contract (批准/确认/报价) or charts/data, the sender is an approver, or filenames look like scans/screenshots. Then add `💡 Embedded images may contain key info — shall I check?`; on yes, `get-email` saves the images and you can read them. `get-email` marks each image inside the body where it sits (`[🖼 image 1/2 → <path>]`), so read the marker's neighbourhood first: an image under someone's sentence belongs to that message, and in a thread that tells you who sent the screenshot and what it answers. Ignore signatures, logos, and small `image001.png`-style banners.
 
 ---
 

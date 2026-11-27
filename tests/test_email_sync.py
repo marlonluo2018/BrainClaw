@@ -5,8 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -217,7 +220,7 @@ class FetchWrapperTests(unittest.TestCase):
             meta.write_text(json.dumps({"last_successful_fetch_at": watermark.isoformat()}), encoding="utf-8")
             self.assertEqual(30, run_email_sync._auto_determine_days(meta, output))
 
-    def test_active_run_state_blocks_overlap_until_lock_expires(self) -> None:
+    def test_leftover_fetching_run_state_is_reported_not_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             state = Path(temp_dir) / "latest-run.json"
             now = datetime.now(timezone.utc)
@@ -226,10 +229,8 @@ class FetchWrapperTests(unittest.TestCase):
                 "started_at": now.isoformat(),
                 "status": "fetching",
             }), encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "Overlapping email-sync fetch blocked"):
-                run_email_sync.ensure_single_fetch_allowed(state, now=now)
-            later = now + timedelta(seconds=run_email_sync.FETCH_LOCK_MAX_AGE_SECONDS)
-            run_email_sync.ensure_single_fetch_allowed(state, now=later)
+            # A stale run state is a record, not a barrier: it only logs.
+            run_email_sync.ensure_single_fetch_allowed(state, now=now)
 
     def test_completed_run_does_not_block_new_explicit_sync(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -277,14 +278,16 @@ class FetchWrapperTests(unittest.TestCase):
 
             self.assertEqual(2, fetch_mock.call_count)
 
-    def test_main_blocks_recorded_active_fetch_before_outlook(self) -> None:
+    def test_main_waits_for_a_concurrent_fetch_then_runs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             run_state_path = root / "latest-run.json"
-            run_state_path.write_text(json.dumps({
-                "run_id": "ACTIVE",
-                "started_at": datetime.now(timezone.utc).isoformat(),
-                "status": "fetching",
+            lock = run_email_sync._fetch_lock_path(run_state_path)
+            lock.write_text(json.dumps({
+                "run_id": "PEER",
+                "host": socket.gethostname(),
+                "pid": os.getpid(),  # live: the wait, never a takeover, must happen
+                "owner": "root-agent",
             }), encoding="utf-8")
             argv = [
                 "run_email_sync.py",
@@ -293,29 +296,56 @@ class FetchWrapperTests(unittest.TestCase):
                 "--metadata-file", str(root / "latest-meta.json"),
                 "--output-file", str(root / "latest.md"),
                 "--run-state-file", str(run_state_path),
+                "--wait-timeout", "0",
             ]
             with (
                 mock.patch.object(sys, "argv", argv),
-                mock.patch.object(run_email_sync, "fetch_recent_json") as fetch_mock,
-                self.assertRaises(SystemExit) as blocked,
+                mock.patch.object(run_email_sync, "fetch_recent_json", return_value=("[]", 0, {})) as fetch_mock,
+                mock.patch.object(run_email_sync, "prepare_sync_artifacts", return_value={}),
+                mock.patch.object(run_email_sync, "persist_sync_artifacts"),
+                self.assertRaises(SystemExit) as exited,
             ):
                 run_email_sync.main()
-            self.assertEqual(1, blocked.exception.code)
-            fetch_mock.assert_not_called()
+            self.assertEqual(1, exited.exception.code)
+            fetch_mock.assert_called_once()  # the peer was waited for, not failed fast
+            self.assertTrue(lock.exists())  # a timed-out waiter never steals the lock
 
-
-    def test_fetch_lock_is_exclusive_and_released(self) -> None:
+    def test_fetch_lock_waits_for_live_owner_then_takes_it(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             lock = Path(temp_dir) / "latest-run.json.lock"
-            run_email_sync.acquire_fetch_lock(lock)
-            with self.assertRaisesRegex(RuntimeError, "Overlapping email-sync fetch blocked"):
-                run_email_sync.acquire_fetch_lock(lock)
-            run_email_sync.release_fetch_lock(lock)
-            # Re-acquirable after release, and the exclusive create is atomic:
-            # exactly one of two simultaneous acquisitions wins.
-            run_email_sync.acquire_fetch_lock(lock)
+            lock.write_text(json.dumps({
+                "run_id": "PEER",
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+            }), encoding="utf-8")
+            owner_pid = os.getpid()
+            def release_after_wait(seconds: float) -> None:
+                del seconds
+                if owner_pid:
+                    lock.unlink(missing_ok=True)
+            threading.Timer(0.3, release_after_wait, (0,)).start()
+            note = run_email_sync.acquire_fetch_lock(
+                lock, wait_timeout_seconds=10, poll_seconds=0.05,
+            )
+            self.assertIn("waited", note)
             run_email_sync.release_fetch_lock(lock)
             self.assertFalse(lock.exists())
+
+    def test_abandoned_fetch_lock_of_dead_pid_is_taken_over_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock = Path(temp_dir) / "latest-run.json.lock"
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            lock.write_text(json.dumps({
+                "run_id": "CRASHED",
+                "host": socket.gethostname(),
+                "pid": dead.pid,
+            }), encoding="utf-8")
+            started = time.monotonic()
+            note = run_email_sync.acquire_fetch_lock(lock, wait_timeout_seconds=30)
+            self.assertEqual("", note)  # no waiting at all
+            self.assertLess(time.monotonic() - started, 20)
+            run_email_sync.release_fetch_lock(lock)
 
     def test_stale_fetch_lock_is_taken_over(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1672,7 +1702,7 @@ class ConciseSummaryTests(unittest.TestCase):
 
         Marlon 2026-11-05: "即使是我的邮件，只要 changed，就要说明" — an outbound
         message that added an ask/timeline/field is not exempt because it came
-        from this mailbox. It is shown as "← to {recipient}" so the line says
+        from this mailbox. It is shown as "to {recipient}" so the line says
         who it went to rather than repeating that the sender is the user.
         """
         import email_sync_summary
@@ -1688,7 +1718,7 @@ class ConciseSummaryTests(unittest.TestCase):
                 mock.patch.object(email_sync_summary, "safe_read", side_effect=lambda p: content):
             out = email_sync_summary.build_concise_summary(applied, candidates, date(2026, 10, 14))
         self.assertIn("**📧 Changed (1)**", out)
-        self.assertIn("**#1** ← to Alex Chen", out)
+        self.assertIn("**#1** to Alex Chen", out)
         self.assertNotIn("Meng Ning Luo —", out, "do not echo the user as the sender")
 
     def test_concise_omits_field_edit_placeholders(self) -> None:

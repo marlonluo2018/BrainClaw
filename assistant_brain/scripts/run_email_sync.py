@@ -10,9 +10,10 @@ The wrapper is intentionally conservative for agent/Codex execution:
 - validate Outlook JSON before replacing the stable input snapshot
 - stage snapshot, metadata, structured evidence, and diagnostic output together; promote only after success
 - accept a verified empty Outlook result as a valid fresh snapshot by default
-- block overlapping top-level fetches with an exclusively-created lock file (a plain
+- serialize concurrent top-level fetches with an exclusively-created lock file (a plain
   check-then-write on the run state cannot stop two processes that both pass the check);
-  a lock older than FETCH_LOCK_MAX_AGE_SECONDS is treated as abandoned and taken over
+  a second process WAITS for the running fetch instead of failing, and a lock whose
+  owner is provably gone (dead pid, same host) is taken over immediately
 - on any failure, stop without touching the last good snapshot (no fallback)
 
 Usage:
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -47,8 +49,13 @@ DEFAULT_CANDIDATES_FILE = SYNC_RESULTS_DIR / "latest-candidates.json"
 DEFAULT_METADATA_FILE = SYNC_RESULTS_DIR / "latest-meta.json"
 DEFAULT_RUN_STATE_FILE = SYNC_RESULTS_DIR / "latest-run.json"
 MAX_AUTO_DAYS = 30
-# Longer than a full fetch + processing run (90s + 90s timeouts plus margin).
+# Age-only fallback for taking over a lock we cannot attribute to a live process on
+# this host. Longer than a full fetch + processing run (90s + 90s timeouts plus margin).
 FETCH_LOCK_MAX_AGE_SECONDS = 300
+# How long a second caller waits for the running fetch before giving up; longer than
+# a full fetch + processing run plus the owner's artifact promotion.
+FETCH_WAIT_TIMEOUT_SECONDS = 240
+FETCH_WAIT_POLL_SECONDS = 1.0
 OUTLOOK_SKILL_ROOT = BRAIN_DIR / "skills" / "outlook_com_skill"
 OUTLOOK_SKILL = OUTLOOK_SKILL_ROOT / "scripts" / "outlook_skill.py"
 EMAIL_SYNC = BRAIN_DIR / "scripts" / "email_sync.py"
@@ -139,10 +146,12 @@ def _parse_state_time(raw: Any) -> datetime | None:
 
 
 def ensure_single_fetch_allowed(run_state_path: Path, *, now: datetime | None = None) -> None:
-    """Block only an overlapping active fetch, not a later explicit sync request.
+    """Report a recorded "fetching" run state, but never block on it alone.
 
-    A "fetching" lock older than FETCH_LOCK_MAX_AGE_SECONDS (or without a readable
-    start time) belongs to an abandoned run and no longer blocks.
+    The run state is a record, not the authority: only the lock file decides.
+    This notices a leftover "fetching" record (an earlier run died before it
+    could write a final status) so the takeover is visible in the log rather
+    than silent.
     """
     if not run_state_path.exists():
         return
@@ -150,26 +159,19 @@ def ensure_single_fetch_allowed(run_state_path: Path, *, now: datetime | None = 
     if state.get("status") != "fetching":
         return
     started_at = _parse_state_time(state.get("started_at"))
-    if started_at is None:
-        return
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    age_seconds = max(
-        0,
-        int((current.astimezone(timezone.utc) - started_at.astimezone(timezone.utc)).total_seconds()),
-    )
-    run_id = state.get("run_id", "unknown")
-    if age_seconds >= FETCH_LOCK_MAX_AGE_SECONDS:
-        print(
-            f"[email-sync] Ignoring abandoned fetch lock (started {age_seconds}s ago, run_id={run_id}).",
-            file=sys.stderr,
+    age_seconds = 0
+    if started_at is not None:
+        age_seconds = max(
+            0,
+            int((current.astimezone(timezone.utc) - started_at.astimezone(timezone.utc)).total_seconds()),
         )
-        return
-    raise RuntimeError(
-        "Overlapping email-sync fetch blocked: another top-level fetch is still active "
-        f"(started {age_seconds}s ago, run_id={run_id}). "
-        f"Wait for it to finish; the lock expires after {FETCH_LOCK_MAX_AGE_SECONDS}s."
+    print(
+        f"[email-sync] Run state still says 'fetching' (started {age_seconds}s ago, "
+        f"run_id={state.get('run_id', 'unknown')}); the lock file decides whether a fetch is live.",
+        file=sys.stderr,
     )
 
 
@@ -177,37 +179,123 @@ def _fetch_lock_path(run_state_path: Path) -> Path:
     return run_state_path.with_name(run_state_path.name + ".lock")
 
 
-def acquire_fetch_lock(lock_path: Path, *, max_age_seconds: int = FETCH_LOCK_MAX_AGE_SECONDS) -> None:
-    """Claim the fetch lock through an exclusive file create.
+def _read_lock_payload(lock_path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
-    `ensure_single_fetch_allowed` reads the run state before writing it, so two
-    processes starting together can both pass it. An O_EXCL ("x") create is
-    decided by the filesystem: exactly one process wins. A stale lock (killed
-    process) is removed once and retried; the retry loser then sees a fresh
-    lock and is blocked correctly.
+
+def _lock_owner_is_gone(lock_path: Path, payload: dict[str, Any]) -> str | None:
+    """Return a human reason when the lock owner provably no longer exists."""
+    owner_pid = payload.get("pid")
+    owner_host = payload.get("host")
+    if not isinstance(owner_pid, int) or owner_pid <= 0:
+        return None
+    if not owner_host or str(owner_host).lower() != socket.gethostname().lower():
+        return None  # another machine, or an unrecorded owner: age decides
+    if owner_pid == os.getpid():
+        return None
+    if sys.platform == "win32":
+        query = [
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f"if (Get-Process -Id {owner_pid} -ErrorAction SilentlyContinue) {{ 'alive' }}",
+        ]
+    else:
+        query = ["ps", "-p", str(owner_pid), "-o", "pid="]
+    try:
+        result = subprocess.run(query, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None  # cannot tell: age decides, never a false takeover
+    if result.returncode != 0:
+        return None
+    if sys.platform == "win32":
+        alive = "alive" in (result.stdout or "")
+    else:
+        alive = bool((result.stdout or "").strip())
+    if alive:
+        return None
+    return f"its owner process (pid {owner_pid}) is no longer running"
+
+
+def _lock_is_abandoned(lock_path: Path, *, max_age_seconds: int) -> str | None:
+    """Return why an existing lock may be taken over, or None while it is live."""
+    gone = _lock_owner_is_gone(lock_path, _read_lock_payload(lock_path))
+    if gone:
+        return f"abandoned fetch lock: {gone}"
+    try:
+        age_seconds = max(0, int(time.time() - lock_path.stat().st_mtime))
+    except OSError:
+        return None  # vanished between check and stat: let the caller retry the create
+    if age_seconds >= max_age_seconds:
+        return f"abandoned fetch lock: unclaimed for {age_seconds}s"
+    return None
+
+
+def _describe_lock(lock_path: Path) -> str:
+    payload = _read_lock_payload(lock_path)
+    try:
+        age_seconds = max(0, int(time.time() - lock_path.stat().st_mtime))
+    except OSError:
+        age_seconds = 0
+    return (
+        f"run_id={payload.get('run_id', 'unknown')} owner={payload.get('owner', 'unknown')} "
+        f"pid={payload.get('pid', '?')} age={age_seconds}s"
+    )
+
+
+def acquire_fetch_lock(
+    lock_path: Path,
+    *,
+    max_age_seconds: int = FETCH_LOCK_MAX_AGE_SECONDS,
+    wait_timeout_seconds: int = FETCH_WAIT_TIMEOUT_SECONDS,
+    poll_seconds: float = FETCH_WAIT_POLL_SECONDS,
+) -> str:
+    """Claim the fetch lock, WAITING for a live owner instead of failing.
+
+    An O_EXCL ("x") create is decided by the filesystem, so two processes
+    starting together cannot both win. The loser is a peer agent, not a mistake:
+    it waits, re-checking the lock until it is released, until its owner is
+    provably gone (then it is taken over at once), or until the wait timeout
+    passes. Returns a short note describing any wait, or "" if the lock was free.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
+    deadline = time.monotonic() + max(0, wait_timeout_seconds)
+    waited_note = ""
+    announced = False
+    while True:
         try:
             with lock_path.open("x", encoding="utf-8") as handle:
                 handle.write(json.dumps({
                     "run_id": uuid.uuid4().hex,
                     "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "host": socket.gethostname(),
+                    "pid": os.getpid(),
+                    "owner": "root-agent",
                 }))
-            return
+            return waited_note
         except FileExistsError:
-            try:
-                age_seconds = max(0, int(time.time() - lock_path.stat().st_mtime))
-            except OSError:
-                age_seconds = max_age_seconds  # vanished between check and stat; treat as stale
-            if age_seconds < max_age_seconds:
-                raise RuntimeError(
-                    "Overlapping email-sync fetch blocked: another top-level fetch is still active "
-                    f"(lock age {age_seconds}s). "
-                    f"Wait for it to finish; the lock expires after {max_age_seconds}s."
-                )
-            lock_path.unlink(missing_ok=True)
-    raise RuntimeError("Could not acquire the email-sync fetch lock after clearing a stale lock")
+            abandoned = _lock_is_abandoned(lock_path, max_age_seconds=max_age_seconds)
+            if abandoned:
+                print(f"[email-sync] Taking over {abandoned}.", file=sys.stderr)
+                lock_path.unlink(missing_ok=True)
+                continue
+        if not announced:
+            print(
+                f"[email-sync] Another email-sync fetch is running ({_describe_lock(lock_path)}); "
+                f"waiting up to {wait_timeout_seconds}s for it to finish...",
+                file=sys.stderr,
+            )
+            announced = True
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Timed out waiting for the running email-sync fetch to finish "
+                f"({_describe_lock(lock_path)}). It may still be running; retry once it ends."
+            )
+        time.sleep(poll_seconds)
+        if not waited_note:
+            waited_note = "waited for the previous fetch to finish"
 
 
 def release_fetch_lock(lock_path: Path) -> None:
@@ -245,7 +333,7 @@ def _commit_staged_files(staged: dict[Path, Path]) -> None:
             stage.unlink(missing_ok=True)
 
 
-def persist_sync_artifacts(
+def prepare_sync_artifacts(
     raw_json: str,
     metadata: dict[str, Any],
     input_path: Path,
@@ -256,8 +344,13 @@ def persist_sync_artifacts(
     replace_input: bool,
     timeout_seconds: int,
     verbose: bool = False,
-) -> None:
-    """Render staged evidence, then promote the complete snapshot bundle together."""
+) -> dict[Path, Path]:
+    """Render every snapshot artifact into staged files and return target -> stage.
+
+    Only the owner's own pid-named staged files are written here, so this half
+    can run outside the fetch lock: a peer sync that is already rendering is not
+    slowed down, and nothing shared changes until `_commit_staged_files`.
+    """
     effective_candidates_path = candidates_path or DEFAULT_CANDIDATES_FILE
     staged_input = _stage_path(input_path, "input")
     staged_metadata = _stage_path(metadata_path, "metadata")
@@ -294,9 +387,41 @@ def persist_sync_artifacts(
         }
         if replace_input:
             staged = {input_path: staged_input, **staged}
+        return staged
+    except BaseException:
+        for stage in stage_paths:
+            stage.unlink(missing_ok=True)
+        raise
+
+
+def persist_sync_artifacts(
+    raw_json: str,
+    metadata: dict[str, Any],
+    input_path: Path,
+    metadata_path: Path,
+    output_path: Path,
+    candidates_path: Path | None = None,
+    *,
+    replace_input: bool,
+    timeout_seconds: int,
+    verbose: bool = False,
+) -> None:
+    """Render staged evidence, then promote the complete snapshot bundle together."""
+    staged = prepare_sync_artifacts(
+        raw_json,
+        metadata,
+        input_path,
+        metadata_path,
+        output_path,
+        candidates_path,
+        replace_input=replace_input,
+        timeout_seconds=timeout_seconds,
+        verbose=verbose,
+    )
+    try:
         _commit_staged_files(staged)
     finally:
-        for stage in stage_paths:
+        for stage in staged.values():
             stage.unlink(missing_ok=True)
 
 
@@ -467,6 +592,7 @@ def _add_sync_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--candidates-file", type=str, default=str(DEFAULT_CANDIDATES_FILE), help="Where to save structured classifier evidence")
     parser.add_argument("--run-state-file", type=str, default=str(DEFAULT_RUN_STATE_FILE), help="State file used to block overlapping active Outlook fetches")
     parser.add_argument("--fetch-timeout", type=int, default=90, help="Timeout in seconds for the Outlook skill public CLI")
+    parser.add_argument("--wait-timeout", type=int, default=FETCH_WAIT_TIMEOUT_SECONDS, help="Max seconds to wait for a concurrent fetch to finish before giving up")
     parser.add_argument("--process-timeout", type=int, default=90, help="Timeout in seconds for email_sync.py processing")
     parser.add_argument("--verbose", action="store_true", help="Print verbose log messages to stderr")
 
@@ -602,23 +728,16 @@ def main() -> None:
     run_id = ""
     lock_path = _fetch_lock_path(run_state_path)
     lock_acquired = False
+    run_state_owned = False
+    staged: dict[Path, Path] = {}
     try:
         ensure_single_fetch_allowed(run_state_path)
-        acquire_fetch_lock(lock_path)
-        lock_acquired = True
-        run_id = uuid.uuid4().hex
-        _write_run_state(run_state_path, {
-            "schema_version": 1,
-            "run_id": run_id,
-            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "status": "fetching",
-            "days": args.days,
-            "owner": "root-agent",
-        })
 
+        # Fetch and render into this process's own staged files first: that part
+        # needs no lock, so a peer sync is never slowed down by it.
         raw_json, count, fetch_state = fetch_recent_json(args)
         metadata = build_snapshot_metadata(raw_json, count, args.days, fetch_state)
-        persist_sync_artifacts(
+        staged = prepare_sync_artifacts(
             raw_json,
             metadata,
             input_path,
@@ -629,6 +748,22 @@ def main() -> None:
             timeout_seconds=args.process_timeout,
             verbose=args.verbose,
         )
+
+        # Waiting for the running fetch is expected when peer agents sync at the
+        # same time; the wait is announced and bounded, never an instant failure.
+        acquire_fetch_lock(lock_path, wait_timeout_seconds=max(0, args.wait_timeout))
+        lock_acquired = True
+        run_id = uuid.uuid4().hex
+        run_state_owned = True
+        _write_run_state(run_state_path, {
+            "schema_version": 1,
+            "run_id": run_id,
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "status": "fetching",
+            "days": args.days,
+            "owner": "root-agent",
+        })
+        _commit_staged_files(staged)
         _write_run_state(run_state_path, {
             "schema_version": 1,
             "run_id": run_id,
@@ -643,7 +778,7 @@ def main() -> None:
         log(f"saved stable input: {display_path(input_path)}", verbose=args.verbose)
         print(display_path(output_path))
     except RuntimeError as exc:
-        if run_id:
+        if run_state_owned:
             current_state = _load_metadata(run_state_path)
             current_state.update({
                 "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -654,6 +789,8 @@ def main() -> None:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
     finally:
+        for stage in staged.values():
+            stage.unlink(missing_ok=True)
         if lock_acquired:
             release_fetch_lock(lock_path)
 

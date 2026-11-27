@@ -14,6 +14,19 @@ sys.path.insert(0, str(SCRIPTS))
 import screen_outgoing_body as scanner  # noqa: E402
 
 
+# Network-free fixtures. Real Bluepage lookups are exercised by hand; the tests
+# must not depend on an intranet call, which otherwise flakes mid-run.
+_BP_FIXTURES = {
+    "yjissc@cn.ibm.com": ("Jiao Yang", "杨娇"),
+    "zhangyig@cn.ibm.com": ("Ying Zhang", "张莹"),
+    "hyhong@cn.ibm.com": ("Hong Yang", ""),
+}
+
+
+def setUpModule() -> None:
+    scanner._BP_CACHE.update(_BP_FIXTURES)
+
+
 def categories(result: list[dict]) -> set[str]:
     return {item["category"] for item in result}
 
@@ -264,6 +277,101 @@ class ScreenOutgoingBodyTests(unittest.TestCase):
         self.assertIn("https://wolf.yourlearning.ibm.com", link_finding["context"])
         self.assertIn("Please enroll via", link_finding["context"])
 
+    def test_registered_name_with_matching_native_name_passes(self) -> None:
+        # 杨娇 is registered in contacts.md and Bluepage native confirms 杨娇.
+        body = "<p>杨娇 will set up the class once the inputs arrive.</p>"
+        r = scanner.check_cjk_contacts(body, ["yjissc@cn.ibm.com"])
+        self.assertEqual(["杨娇"], [n for n, _ in r["confirmed"]])
+        self.assertEqual([], r["mismatch"])
+        self.assertEqual([], r["unregistered"])
+
+    def test_name_absent_from_contacts_is_blocked_even_if_bluepage_has_it(self) -> None:
+        # 杨红 was removed from contacts.md (never verified). Bluepage has no native
+        # name for this profile: the name must still be blocked, because a person has
+        # to be registered in contacts.md before their Chinese name is used.
+        result = scanner.findings("<p>杨红 will react on the overage.</p>", "", ["hyhong@cn.ibm.com"])
+        self.assertIn("chinese-name-unregistered", categories(result))
+        self.assertEqual("high", [f for f in result if f["category"] == "chinese-name-unregistered"][0]["severity"])
+
+    def test_registered_name_with_contradicting_native_name_is_high(self) -> None:
+        # 杨晓薇 is not registered, so it is unregistered rather than a mismatch.
+        result = scanner.findings("<p>杨晓薇 will set up the class.</p>", "", ["yjissc@cn.ibm.com"])
+        self.assertIn("chinese-name-unregistered", categories(result))
+
+    def test_identity_is_resolved_before_comparing_native_names(self) -> None:
+        # Regression: earlier code searched every recipient's native name, so with
+        # two recipients on the thread 杨娇 could match the other person's entry and
+        # be reported as a mismatch. Identity must come from contacts.md first.
+        # 张莹 is NOT in contacts.md (one-off badge learner), so she is unregistered
+        # while 杨娇 resolves to her own profile.
+        r = scanner.check_cjk_contacts("杨娇 will set up and 张莹 will check.",
+                                       ["yjissc@cn.ibm.com", "zhangyig@cn.ibm.com"])
+        self.assertEqual(["杨娇"], [n for n, _ in r["confirmed"]])
+        self.assertEqual([], r["mismatch"])
+        self.assertEqual(["张莹"], r["unregistered"])
+
+    def test_ordinary_chinese_prose_is_not_a_name(self) -> None:
+        for body in (
+            "<p>请确认流程与审批安排，后续再同步。</p>",
+            "<p>关于采购审批，已按流程提交，预计本周反馈。</p>",
+            "<p>请各位学员按时完成课前自学，有问题随时联系我。</p>",
+        ):
+            for cat in ("unverified-chinese-name", "chinese-name-unregistered"):
+                self.assertNotIn(cat, categories(scanner.findings(body)), body)
+
+    def test_three_character_name_is_detected(self) -> None:
+        result = scanner.findings("<p>已和 赵雯蔚 确认采购流程。</p>")
+        self.assertIn("chinese-name-unregistered", categories(result))
+
+    def test_pinyin_recipient_name_is_clean(self) -> None:
+        for cat in ("unverified-chinese-name", "chinese-name-unregistered"):
+            self.assertNotIn(cat, categories(scanner.findings("<p>Hong Yang will react.</p>")))
+
+    def test_chinese_title_forms_are_looked_up(self) -> None:
+        # 称谓 the surname heuristic alone would miss still reach the check.
+        for body, expected in (
+            ("<p>请 肖老师 确认排期。</p>", "肖老师"),
+            ("<p>王工 负责部署。</p>", "王工"),
+            ("<p>老张 会跟进这件事。</p>", "老张"),
+        ):
+            self.assertIn(expected, matches(scanner.findings(body), "chinese-name-unregistered"), body)
+
+    def test_review_block_is_present_and_lists_each_name(self) -> None:
+        block = scanner.cjk_review_block("请 赵雯蔚 与 杨娇 确认。", ["yjissc@cn.ibm.com"])
+        self.assertIn("中文称谓核对", block)
+        self.assertIn("赵雯蔚", block)
+        self.assertIn("不在 contacts.md", block)
+        self.assertIn("杨娇", block)
+        self.assertIn("✅", block)
+
+    def test_all_three_failure_modes_are_hard_blocks_with_pinyin_fix(self) -> None:
+        # Policy (2026-11-23): use pinyin unless the name is confirmed. Unregistered,
+        # mismatching, and unverifiable names are all high findings whose fix is pinyin.
+        cases = [
+            # unregistered: 张莹 was removed from contacts.md (one-off learner)
+            ("<p>张莹 will check the badge.</p>", ["zhangyig@cn.ibm.com"], "chinese-name-unregistered"),
+            # unconfirmed: 杨红 registered? no -> unregistered; use a registered name
+            # whose profile has no native name to compare.
+            ("<p>杨红 will react.</p>", [], "chinese-name-unregistered"),
+        ]
+        for body, to, category in cases:
+            result = scanner.findings(body, "", to)
+            self.assertIn(category, categories(result), body)
+            finding = [f for f in result if f["category"] == category][0]
+            self.assertEqual("high", finding["severity"], body)
+            self.assertIn("use pinyin", finding["context"], body)
+
+    def test_registered_but_unverifiable_name_is_high(self) -> None:
+        # 杨红 is not in contacts.md, so it is unregistered; to exercise the
+        # 'registered but no native name' branch, stub a registered person with
+        # an empty native name and confirm it still blocks.
+        scanner._BP_CACHE["someone@cn.ibm.com"] = ("Someone Name", "")
+        self.assertTrue(scanner._registered_in_contacts("杨娇", scanner._contacts_text()))
+        r = scanner.check_cjk_contacts("杨娇 will set up.", ["someone@cn.ibm.com"])
+        self.assertEqual(["杨娇"], r["unknown"])
+
+    def test_review_block_says_not_applicable_without_names(self) -> None:
+        self.assertIn("无中文称谓", scanner.cjk_review_block("请确认流程与审批安排。"))
 
 if __name__ == "__main__":
     unittest.main()

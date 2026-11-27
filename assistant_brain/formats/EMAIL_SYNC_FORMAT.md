@@ -15,6 +15,8 @@ The summary has **two tiers**, because the full rendering is tens of KB and the 
 
 The concise summary is relayed to the user verbatim. The full one exists so nothing is lost — the user can ask "show me the full sync" or "what did #29 say".
 
+**Relayed once, after the gate passes.** `email_sync_verify.py` must exit 0 before any of this reaches the user. The relay is a single message: no progress narration while the sync runs, no corrections or addenda after the summary. A summary followed by "correction: …" is a defect in the run, not a style problem — the user has to read the same ground twice and work out which version stands (2026-11-18).
+
 **Concise-tier content rules** (this is where the old format was too heavy):
 
 | Section | Concise tier |
@@ -36,6 +38,7 @@ Rules for the concise tier:
 - Counts replace enumerations: "5 ignored (4 newsletters, 1 auto-reply)" not a 5-row table.
 - If a section is empty, omit the heading entirely rather than writing "none" — **except the `🔁 Asks` verdict, which is never omitted** (see "Ask verdict" below).
 - **`Changed` is per-email, never collapsed** — it is the index the user reads to point at mail ("tell me about #18"). Volume reduction happens in Do now / Waiting on and the ignore/filtered footer, not here.
+- **A placeholder never survives.** `{{mail #N}}` / `{{create-task #N}}` are fill-in markers; a rendered summary still containing one is unfinished and must not be relayed. `email_sync_verify.py` fails on it.
 
 ---
 

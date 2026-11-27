@@ -14,8 +14,9 @@ The root `/adhoc/` directory remains Git-ignored and is the required location fo
 - `email_sync_summary.py` - renders the deterministic email-sync summary skeleton (geo grouping, updated blocks, open asks, ignored table, stale tasks, audit) from `latest-applied.json`, leaving `{{placeholders}}` for the classifier's semantic content
 - `followup.py` - stale-task and follow-up analysis
 - `shared_config.py` - shared paths, parsing, and console setup
-- `run_email_sync.py` - mandatory first executable step for every explicit full sync; fetches through the Outlook skill's public JSON contract, accepts verified empty results, and blocks overlapping active fetches (a lock older than 5 minutes is treated as abandoned); failures stop without fallback
+- `run_email_sync.py` - mandatory first executable step for every explicit full sync; fetches through the Outlook skill's public JSON contract, accepts verified empty results, and serializes concurrent fetches instead of failing (a second caller waits for the running one; a lock whose owner process is provably gone, or one idle past 5 minutes, is taken over); failures stop without fallback
 - `screen_outgoing_body.py` - deterministic scanner for outgoing email bodies; flags EPD/Class/PO/task identifiers, internal-only link hosts, and deliberation wording for the EMAIL_REVIEW_RULEBOOK.md review
+- `reply_source.py` - lists the reply-source candidates a task file already recorded (per ConversationID, newest first, with each side's latest message); powers the "which thread?" question before drafting and never replaces the live newest-message check inside `reply`
 - `manage_ignore_candidates.py` - manage email-sync ignore state
 - `update_task.py` - structured task-file updates
 - `validate_processes.py` - process schema/index validation

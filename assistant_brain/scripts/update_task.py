@@ -13,7 +13,7 @@ import re
 import sys
 from typing import Any, Iterable, NamedTuple
 
-from shared_config import BRAIN_DIR, configure_utf8_stdio
+from shared_config import BRAIN_DIR, configure_utf8_stdio, parse_ask_line
 
 configure_utf8_stdio()
 
@@ -321,6 +321,36 @@ def _due_token(raw: str) -> str:
     return f"{{Due: {due}}}"
 
 
+def _strip_contact_prefix(text: str, contact: str, prefix: str) -> str:
+    """Drop a caller-repeated person name from the head of an ask's text.
+
+    The written line already carries the name ("to X: …" / "X: …"), so a text
+    that opens with it doubles it up. Callers repeat it in more shapes than
+    "to X: " — the 2026-11-21 sync wrote "Confirm to GEORGE VARGHESE that …"
+    because an uppercase contact missed the case-sensitive-looking prefix test,
+    and "Reply to Ya Nan Wei: …" would slip through it the same way. So match
+    the name anywhere in the first few words, case-insensitively, with or
+    without a leading "to".
+
+    Only a `contact` that names exactly one person is stripped: with a shared
+    contact ("Feng Min and Hui Juan Tao", "13 AO practice contacts") the text
+    legitimately addresses one of them by name, and stripping the shared string
+    would mangle it.
+    """
+    name = re.sub(r"[^a-z0-9]+", " ", contact.lower()).strip()
+    if not name or name != contact.lower().strip():
+        return text  # an email address or a shared/aggregate label: leave it
+    words = text.split()
+    head_words = name.split()
+    for start in range(0, min(3, len(words))):
+        if [re.sub(r"[^a-z0-9]+", " ", w.lower()).strip() for w in words[start:start + len(head_words)]] != head_words:
+            continue
+        rest = " ".join(words[start + len(head_words):]).lstrip()
+        rest = rest.lstrip(":;,.-").lstrip()
+        return rest or text
+    return text
+
+
 def _ask_line(kind: str, item: dict) -> str:
     due = _due_token(str(item.get("due", "TBD")))
     contact = _clean_inline(item.get("contact", ""), "ask.contact")
@@ -329,16 +359,72 @@ def _ask_line(kind: str, item: dict) -> str:
         target = f"to {contact}: " if contact else ""
         # The contact prefix is added here; strip it from the text if the
         # caller repeated it, so the written line doesn't double it up.
-        if target and text.lower().startswith(target.lower()):
-            text = text[len(target):].lstrip()
+        text = _strip_contact_prefix(text, contact, "to ")
         return f"- [ ] {due} 🎯 {target}{text}"
     target = f"{contact}: " if contact else ""
-    if target and text.lower().startswith(target.lower()):
-        text = text[len(target):].lstrip()
+    text = _strip_contact_prefix(text, contact, "")
     return f"- {due} ⏳ {target}{text}"
 
 
-def _add_unique_to_subsection(lines: list[str], heading: str, new_line: str) -> bool:
+# Two asks to the same person about the same thing, worded differently, are one
+# obligation — but nothing in the file says so. On 2026-11-18 the classifier and
+# the ask reconciler each added its own version of one Sandeep Magavi ask
+# ("Send Wendy detailed descriptions…" / "Send Sandeep Magavi detailed
+# descriptions…"), and the exact-match dedupe below let both through. The user
+# then saw one obligation listed twice.
+#
+# Exact duplicates stay a silent no-op (re-applying a plan must be idempotent).
+# A *near* duplicate raises instead: silently dropping it would lose a real
+# obligation, and silently keeping it is the bug. Raising rejects the whole plan
+# before anything is written, which is where the fix belongs.
+ASK_SIMILARITY_THRESHOLD = 0.85
+
+
+def _ask_comparison_text(line: str) -> tuple[str, str]:
+    """(person, what) of an Asks line, normalised for similarity comparison.
+
+    The due token and the list marker are dropped — they are bookkeeping, not
+    the obligation — and the text is lowercased with punctuation flattened so
+    that "Send Wendy the descriptions" and "send wendy the descriptions."
+    compare as the same words.
+    """
+    parsed = parse_ask_line(line)
+    if parsed is None:
+        person, what = "", line
+    else:
+        person, what = parsed.person, parsed.what
+    # A person's own name is often repeated inside the action text ("to Sandeep
+    # Magavi: Send Sandeep Magavi …"). Removing it keeps that difference from
+    # counting as a distinction between the two obligations.
+    normalized_person = re.sub(r"[^a-z0-9]+", " ", person.lower()).strip()
+    flattened = re.sub(r"[^a-z0-9]+", " ", what.lower())
+    if normalized_person:
+        for token in {normalized_person, normalized_person.split()[0]}:
+            if token:
+                flattened = re.sub(rf"\b{re.escape(token)}\b", " ", flattened)
+    return normalized_person, re.sub(r"\s+", " ", flattened).strip()
+
+
+def _near_duplicate_ask(lines: list[str], heading: str, new_line: str) -> str | None:
+    """Return the existing line that states the same obligation as new_line."""
+    new_person, new_what = _ask_comparison_text(new_line)
+    if not new_what:
+        return None
+    bounds = _section_bounds(lines, heading)
+    if not bounds:
+        return None
+    for existing in lines[bounds[0] + 1:bounds[1]]:
+        old_person, old_what = _ask_comparison_text(existing)
+        if not old_what or old_person != new_person:
+            continue
+        if difflib.SequenceMatcher(None, new_what, old_what).ratio() >= ASK_SIMILARITY_THRESHOLD:
+            return existing
+    return None
+
+
+def _add_unique_to_subsection(
+    lines: list[str], heading: str, new_line: str, *, reject_near_duplicates: bool = False
+) -> bool:
     bounds = _section_bounds(lines, heading)
     if not bounds:
         raise TaskUpdateError(f"Missing subsection {heading}")
@@ -346,6 +432,13 @@ def _add_unique_to_subsection(lines: list[str], heading: str, new_line: str) -> 
     for existing in lines[bounds[0] + 1:bounds[1]]:
         if re.sub(r"\s+", " ", existing).strip().lower() == normalized:
             return False
+    if reject_near_duplicates:
+        similar = _near_duplicate_ask(lines, heading, new_line)
+        if similar is not None:
+            raise TaskUpdateError(
+                f"{heading} already states this obligation in different words: {similar.strip()!r}. "
+                "Re-word the new ask so it is the same line, or drop it from the plan."
+            )
     lines.insert(bounds[0] + 1, new_line)
     return True
 
@@ -723,10 +816,14 @@ def _plan_unfiltered(content: str, update: dict) -> tuple[str, list[str]]:
     if any(asks.get(key) for key in ("add_my_actions", "add_waiting", "complete_my_actions", "remove_waiting")):
         lines = _ensure_asks(lines)
     for item in asks.get("add_my_actions", []):
-        if _add_unique_to_subsection(lines, "### My Actions", _ask_line("my", item)):
+        if _add_unique_to_subsection(
+            lines, "### My Actions", _ask_line("my", item), reject_near_duplicates=True
+        ):
             changes.append("+Ask My Actions")
     for item in asks.get("add_waiting", []):
-        if _add_unique_to_subsection(lines, "### Waiting on Others", _ask_line("waiting", item)):
+        if _add_unique_to_subsection(
+            lines, "### Waiting on Others", _ask_line("waiting", item), reject_near_duplicates=True
+        ):
             changes.append("+Ask Waiting on Others")
     for needle in asks.get("complete_my_actions", []):
         index = _find_unique_line(lines, "### My Actions", needle)

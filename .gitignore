@@ -3,6 +3,8 @@
 
 # Skills directory - contains separate projects
 assistant_brain/skills/*
+# web_app_skill is BrainClaw's own browser-form driver, not a separate project
+!assistant_brain/skills/web_app_skill/
 
 # Logs directory - ignore all logs except current.md
 assistant_brain/logs/*
@@ -77,10 +79,12 @@ assistant_brain/scripts/*
 !assistant_brain/scripts/email_sync_catalog.py
 !assistant_brain/scripts/email_sync_apply.py
 !assistant_brain/scripts/email_sync_summary.py
+!assistant_brain/scripts/email_sync_verify.py
 !assistant_brain/scripts/followup.py
 !assistant_brain/scripts/generate_prompts.py
 !assistant_brain/scripts/manage_ignore_candidates.py
 !assistant_brain/scripts/ooxml_workbook.py
+!assistant_brain/scripts/reply_source.py
 !assistant_brain/scripts/run_email_sync.py
 !assistant_brain/scripts/screen_outgoing_body.py
 !assistant_brain/scripts/shared_config.py

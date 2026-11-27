@@ -49,9 +49,10 @@ py -3 assistant_brain/scripts/run_email_sync.py [--days N]
 
 ## Browsers
 
-- The Chrome instance driven by the **chrome-devtools MCP** is dedicated to the assistant: persistent profile, clean of user logins.
 - The user works in **Edge**. Never assume the user's browser state when driving Chrome, and never claim to see what is on the user's screen.
-- **Driving the user's Edge (IBM w3id SSO) with chrome-devtools-mcp:** there is no `--edge` flag. Connect to a running Edge instance: launch Edge with `--remote-debugging-port=9222`, then pass `--browserUrl http://127.0.0.1:9222`. This preserves the user's w3id SSO session for IBM internal sites (EPD, YourLearning). If Edge isn't on 9222, the user must restart Edge with the debug flag.
+- **Chromium cannot start inside the file sandbox at all** (measured 2026-11-17). Every launch mode fails the same way: Playwright's bundled Chromium raises `PermissionError [WinError 5] Access is denied` at `asyncio/windows_events.py::_make_subprocess_transport`; Edge/Chrome `--headless=new` dies at `mojo\public\cpp\platform\platform_channel.cc` with `Check failed: Access is denied`; Edge with `--remote-debugging-port=9222` never opens the port. This is the same boundary as the Slack driver (see the `slack_web_skill` note below). Changing flags does not help — `--no-sandbox`, `--single-process`, and `--no-zygote` all fail identically. **Browser work therefore belongs to `web_app_skill`, whose daemon runs outside the sandbox** (started by the agent through `py -3`, not by a sandboxed command); loopback HTTP between the sandboxed agent and that daemon works fine (verified, plain TCP and JSON both).
+- **Driving the user's Edge over CDP is not viable on this machine.** Launching Edge with `--remote-debugging-port=9222` from a sandboxed command never binds the port, and doing it by hand is fragile (Edge must be fully closed first, or the flag is ignored and the existing instance is reused). Use `web_app_skill` instead: it drives its own Chromium and stops at any login wall so the user types the credentials.
+- **Every `web_app_skill` daemon restart costs a fresh w3id password + passkey login** (measured 2026-11-17). The Chromium profile and `%LOCALAPPDATA%\web-app-skill\session.json` both persist the local cookies, including session cookies — and it still lands on passkey verification, because w3id's assertion lives server-side. So: keep the daemon alive for the whole task, and debug driver changes against a throwaway page (httpbin, a `data:` URL) instead of restarting in the middle of real work. **Never start the daemon lazily "to test something".**
 
 ---
 
@@ -78,8 +79,22 @@ py -3 assistant_brain/scripts/run_email_sync.py [--days N]
 ## Python & shell
 
 - Windows 11, Git Bash. Run Python as `py -3 <path/from/repo/root>` **without** `cd`.
-- Shell quoting: never put email body text in a shell command string — Bash/PowerShell expand `$60` into `0`. Write the body to a file and pass `--body-file` (see `EMAIL_WORKFLOW.md`).
+- Shell quoting: never put email body text in a shell command string - Bash/PowerShell expand `$60` into `0`. Write the body to a file and pass `--body-file` (see `EMAIL_WORKFLOW.md`).
+- **Never capture a CLI's JSON output with PowerShell `>` or a pipe into `py -3 -c`.** `>` under PowerShell 5.1 writes UTF-16LE, so `json.load` dies on `0xff` at byte 0; a pipe re-encodes UTF-8 into the console codepage and mangles Chinese text. Capture in Python instead: `subprocess.run([sys.executable, "<script>", "--json"], capture_output=True, text=True, encoding="utf-8")`. If a file is genuinely needed, use `| Out-File -Encoding utf8`.
 - **`curl.exe` cannot do HTTPS inside the sandbox** (Schannel: `SEC_E_NO_CREDENTIALS`; same with `-k` and `Invoke-WebRequest`; plain HTTP works). Python ships its own OpenSSL — use `py -3` + `urllib.request` for reachability probes and page fetches. So the curl proxy fallback above can fail in the sandbox for TLS reasons on top of VPN absence. Known reachable without VPN: redhat.com, api.github.com, docs.python.org, bing.com, baidu.com, api.tavily.com, mcp.tavily.com. Blocked (GFW/DNS-poisoned): wikipedia.org, google.com, duckduckgo.com.
+
+---
+
+## Self-checks before running a command (own repeated mistakes)
+
+Four failures that keep costing round trips are avoidable by checking first, not by retrying differently.
+
+1. **Check the command exists before typing it.** CLI subcommands are not guessable: `list-recent` does not exist in `outlook_skill.py` (it is `find-recent`), and the full list is at the top of `assistant_brain/skills/outlook_com_skill/SKILL.md`. Same for script flags — read `--help` once when unsure, instead of burning a call on `invalid choice`.
+2. **Never capture CLI JSON through PowerShell** — `>` writes UTF-16LE and a pipe re-encodes UTF-8; the rule and the `subprocess.run` snippet are under *Python & shell* above.
+3. **Edit anchors: `oldString` must not be a prefix of `newString`.** Equal-prefix edits either truncate the tail (the file silently loses text) or get refused as "newString already in the file". Anchor on a *different* line nearby (e.g. the next timeline entry) and put the inserted text in `newString` above it; after any multi-line edit, read the region back.
+4. **One read, one write, one verify.** Do not chain exploratory shell calls to discover what a file says and then edit in the same breath — read the exact lines with the read tool first, then make one edit, then validate (`validate_tasks.py`, `pytest`). A failed edit is information: change the anchor, not the wording.
+
+Outlook COM calls (`get-email`, `find-thread`, `find-recent`) each open a session and scan folders — 10-30 s apiece and impossible to make cheap. Budget for them by asking every question a single call must answer, and never call one "just to check" what a task file or snapshot already recorded.
 
 ---
 

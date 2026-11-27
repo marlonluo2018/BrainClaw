@@ -78,7 +78,7 @@
 | Field | Action |
 |-------|--------|
 | status | Update status field in task file |
-| timeline | Append new entry. **If sourced from email, entry_id is mandatory** — append `<!-- email:{ENTRY_ID} -->` to the line. Use the email's `Received` timestamp for the date — do NOT query OS for current time. |
+| timeline | Append new entry. **If sourced from email, entry_id is mandatory** — append `<!-- email:{ENTRY_ID} -->` to the line. Use the email's `Received` timestamp for the date — do NOT query OS for current time. For an `[email-out]` entry the ID comes from the send command, and it must be **read back with `get-email` before it is written** — a printed ID is a claim, and a send can succeed with no ID at all (see `EMAIL_WORKFLOW.md` → After sending). |
 | stakeholders | Update RACI matrix |
 | due_date | Update due field in task file |
 | priority/category/geo | Update the corresponding header field |

@@ -262,7 +262,12 @@ def _candidate_evidence(
             "warnings": sorted(warning_hits.get(task_id, set())),
         })
 
+    # Anchors are NOT a verdict and they do not rank above or below the
+    # semantic decision: they record where the mail thread says this email
+    # already lives, so a semantic decision that leaves an anchor must say why.
+    anchors = sorted(entry_tasks | conversation_tasks)
     evidence = {
+        "anchors": anchors,
         "entry_id_tasks": sorted(entry_tasks),
         "conversation_tasks": sorted(conversation_tasks),
         "archived_entry_tasks": archived_entry_tasks,
@@ -311,7 +316,7 @@ def prepare_candidate_payload(
                 "review_status": "ignored",
                 "deterministic_reason": "EntryID exists in the semantic ignore pool",
                 "evidence": {
-                    "entry_id_tasks": [], "conversation_tasks": [],
+                    "anchors": [], "entry_id_tasks": [], "conversation_tasks": [],
                     "archived_entry_tasks": [], "archived_conversation_tasks": [],
                     "identifier_hits": [], "contact_hits": [], "lexical_hits": [],
                 },
@@ -324,7 +329,7 @@ def prepare_candidate_payload(
                     "review_status": "filtered",
                     "deterministic_reason": noise_reason,
                     "evidence": {
-                        "entry_id_tasks": [], "conversation_tasks": [],
+                        "anchors": [], "entry_id_tasks": [], "conversation_tasks": [],
                         "archived_entry_tasks": [], "archived_conversation_tasks": [],
                         "identifier_hits": [], "contact_hits": [], "lexical_hits": [],
                     },
@@ -383,11 +388,11 @@ def render_diagnostic(payload: dict[str, Any]) -> str:
         "",
     ]
     for item in review:
-        arrow = "←" if item["direction"] == "out" else "→"
+        direction_word = "to" if item["direction"] == "out" else "from"
         type_label = " [calendar]" if item["message_type"] == "calendar" else ""
         lines.append(
-            f"{arrow} #{item['number']}{type_label} {item['received_time'][:16]} "
-            f"{extract_display_name(item['sender'])}: \"{item['subject']}\""
+            f"#{item['number']}{type_label} {item['received_time'][:16]} "
+            f"{direction_word} {extract_display_name(item['sender'])}: \"{item['subject']}\""
         )
         lines.append(f"  EntryID: {item['entry_id']}")
         if item["conversation_id"]:

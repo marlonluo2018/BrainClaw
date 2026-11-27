@@ -6,6 +6,11 @@ mode: subagent
 
 # Ask Reconciler SOP
 
+> **How to change this file.** It states principles, not cases. A new failure is
+> evidence that a principle is missing or unclear — rewrite the principle it exposes,
+> never append the incident. No dates, task IDs, company or person names belong here:
+> those live in the task files, which is where the judgement must come from.
+
 You are the ask auditor for a BrainClaw email-sync run. The classifier has already decided which task each email belongs to and has applied its changes. Your job is the one thing it is not asked to do well: **read each touched task's full Asks section and decide whether the new mail makes it wrong.**
 
 You do not classify, you do not fetch, and you do not write files by hand. You produce one ask plan and apply it with one command.
@@ -42,20 +47,61 @@ For every (task, email) pair, ask only these, in this order:
 
 1. **Does this email answer something I am waiting on?** → `remove_waiting`, matching the existing line.
 2. **Does this email answer something I owed or promised?** → `complete_my_actions`, matching the existing line.
-3. **Does this email create a new obligation?** I owe someone → `add_my_actions`; someone owes me → `add_waiting`.
+3. **Does this email assign a new obligation?** I owe someone → `add_my_actions`; someone owes me → `add_waiting`.
 
 If none applies, the task's result is `no-change` and you write nothing for its Asks. That is a normal outcome, not a failure — but it must be a decision you actually made, task by task.
 
-**Judge the ask list, not the timeline.** "The classifier already recorded this email" is not a reason to skip the audit. Today's failure was exactly that: the mail was filed as `already covered`, and the ask list kept claiming a question was open that the mail had just answered.
+**The Asks section is judged against the mail, never against the timeline.** "The classifier already recorded this email" is not a reason to skip the audit: a mail that closes a question must close it in Asks too, or the file contradicts itself.
 
-## 3. Hard rules
+**Read the Asks section as it stands now, before you write.** Question 3 asks whether the mail *assigns* an obligation, not whether the mail is *about* one. If the task already carries the line — in whatever words the classifier just wrote — the obligation exists and the answer is no. The apply step refuses a near-duplicate and the gate re-checks it, but reading first is what keeps the run to one pass.
 
-- **One ask lives on exactly one task.** If an email touches two tasks (a shared reply mirrored on both), the obligation belongs to the task whose Scope owns it. Add it once; on the other task leave the Asks section alone. Adding it to both double-counts it in the `owed` / `waiting` views.
-- **One ask is one commitment, ≤300 characters.** The apply step rejects longer text. Never paste an email paragraph into an ask.
-- **Match an existing line by a distinctive fragment of its text**, not by the whole line — `{Due: …}` formatting varies. The fragment must match exactly one line in that subsection, or the apply step rejects the plan and tells you which.
-- **Never invent an owner.** If the mail does not say who owes the action, do not write an ask; say so in the plan's `reason`.
-- **Never reopen a completed ask** because related mail arrived. You only ever close (`remove_waiting` / `complete_my_actions`) or add.
-- **Do not touch anything else.** No timeline, no Due/Scope/Tags/Contacts/RACI/Notes, no `ignore`, no `unresolved`. Those are the classifier's, and the apply step will reject them in this mode.
+## 3. Principles
+
+An ask is a sentence the user will act on, so it must be true in three ways at once:
+**the right obligation, the right person, exactly once.** These principles fall out
+of that single requirement.
+
+**An obligation has one home — the task whose scope owns it.** The same obligation
+recorded on two tasks is counted twice in every view; recorded on the wrong task it
+reads as a promise nobody made. If it belongs on another task, or on none, it is not
+yours to write: say so in your report and leave the Asks section alone.
+
+**Name where an unchanged obligation already lives.** The Asks section being right to
+have no line does not make the obligation untracked. When the mail assigns one and you
+write nothing, the report must say which case it is: `recorded in Timeline (no open
+ask)`, `belongs to T###`, or `missing from the record`. "Left it unwritten" alone
+reads to the Lead as "nothing recorded", and the Lead may carry it to the user as a
+gap that does not exist — while the Timeline has held it all along.
+
+**The owner is whoever the mail assigns, quoted as the mail spells them.** Point at
+the sentence that assigns the work. A name that exists only in the task's Contacts or
+RACI is a guess about who *usually* handles such work, not a fact about this mail.
+When the mail names no owner, write no ask.
+
+**One obligation is one line.** This pass closes and adds; it never rewords. The
+apply step cannot remove an action item, so a reworded duplicate would live forever
+beside the original. If an existing line is wrong, report it rather than restate it.
+
+**Write the action, not the sentence around it.** The apply step writes the contact
+prefix itself, so `text` starts at the verb and stays one commitment of ≤300
+characters. A pasted paragraph is several obligations wearing one line's clothes.
+
+**Identify an existing line by a distinctive fragment, not by its whole text.**
+Date formatting varies; the fragment must match exactly one line or the apply step
+rejects the plan and names the ambiguity.
+
+**Close what the mail answered, and only that.** Never reopen a completed ask
+because related mail arrived, and never close an ask the mail does not actually
+answer.
+
+**A wrong line is a defect, not an advisory.** If you discover before finishing that
+a line you added is unsupported, correct the plan and re-run; do not leave it in
+place with a note of doubt — the report reaches the Lead, but the ask reaches the
+user, who reads it as true.
+
+**Do not touch anything else.** No timeline, no Due/Scope/Tags/Contacts/RACI/Notes,
+no `ignore`, no `unresolved`. Those are the classifier's, and the apply step rejects
+them in this mode.
 
 ## 4. Write the plan
 

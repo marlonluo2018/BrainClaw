@@ -19,6 +19,7 @@ file* — do not delete a substantive rule to satisfy the number.
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -51,10 +52,22 @@ class SystemPromptShapeTests(unittest.TestCase):
         )
 
     def test_is_generated_from_the_source_of_truth(self) -> None:
-        """AGENTS.md / CLAUDE.md are generated from this file; keep that stated."""
+        """Entrypoint copies are generated from this file; keep that stated."""
         self.assertIn("GENERATED", self.prompt.upper())
         self.assertIn("generate_prompts.py", self.prompt)
         self.assertIn("Single source of truth", self.prompt)
+
+    def test_stays_decoupled_from_harness_and_model(self) -> None:
+        """The prompt must not name a specific agent harness or model.
+
+        It is generated for several harnesses and must stay portable; harness
+        and model details belong in ENVIRONMENT.md or the generated adapters.
+        """
+        forbidden = re.compile(
+            r"(?i)\b(claude|anthropic|openai|gpt|gemini|deepseek|qwen|glm|haiku|sonnet|opus|llama)\b"
+        )
+        hits = forbidden.findall(self.prompt)
+        self.assertEqual([], hits, f"system prompt names a specific harness/model: {hits}")
 
     # ---- routing: every operation must name the workflow that owns it ------
     def test_routes_to_every_workflow_file(self) -> None:
@@ -110,9 +123,9 @@ class SystemPromptShapeTests(unittest.TestCase):
         self.assertIn("approval", self.prompt.lower())
 
     def test_keeps_agent_memory_location(self) -> None:
-        """Memory must live in the repo, not the machine-local store."""
+        """Memory must live in the repo, not a machine-local store."""
         self.assertIn("assistant_brain/memory/", self.prompt)
-        self.assertIn("~/.claude", self.prompt)
+        self.assertIn("machine-local", self.prompt)
 
     def test_points_at_the_email_review_rulebook(self) -> None:
         self.assertIn("EMAIL_REVIEW_RULEBOOK.md", self.prompt)
@@ -187,8 +200,8 @@ class EnvironmentReferenceTests(unittest.TestCase):
         self.assertIn("outlook_skill.py", self.text)
 
     def test_keeps_browser_state_guidance(self) -> None:
-        self.assertIn("chrome-devtools", self.text)
         self.assertIn("Edge", self.text)
+        self.assertIn("web_app_skill", self.text)
 
     def test_keeps_shell_quoting_warning(self) -> None:
         self.assertIn("--body-file", self.text)
